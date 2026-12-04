@@ -17,9 +17,9 @@ const CORE_IMPORTMAP_EXTERNALS = [
 ];
 
 /**
- * Entfernt veraltete Lazy-Chunks (pdfme-*.js), ohne parallele Vite-Vorschaudateien zu löschen.
+ * Entfernt eventuelle Alt-Chunks (pdfme-*.js) aus früheren Splitting-Builds.
  */
-async function bereinigeAltePluginChunks() {
+async function bereinigeAltChunks() {
   try {
     const eintraege = await fs.readdir(DIST_DIR, { withFileTypes: true });
     for (const eintrag of eintraege) {
@@ -34,7 +34,7 @@ async function bereinigeAltePluginChunks() {
 
 /**
  * Kopiert den vorcompilierten ClawPDF-Worker aus @pdfme/converter nach dist/assets/,
- * damit new URL("assets/clawpdf-worker-*.js", import.meta.url) im Core-Bundle-Router auflöst.
+ * damit PDF-Hintergründe (Base-PDF) im Release-.tar.gz ohne externe Requests rendern.
  */
 async function kopierePdfmeWorkerAssets() {
   const quelle = path.join(ROOT_DIR, 'node_modules/@pdfme/converter/dist/assets');
@@ -65,14 +65,13 @@ async function runBuild() {
   if (CLEAN_DIST) {
     await fs.rm(DIST_DIR, { recursive: true, force: true });
   } else {
-    await bereinigeAltePluginChunks();
+    await bereinigeAltChunks();
   }
   await fs.mkdir(DIST_DIR, { recursive: true });
 
   /**
    * clawpdf enthält Laufzeit-Fallbacks für Node.js (`await import("node:zlib")` usw.),
-   * die im Browser (Web-Worker-Pfad) nie ausgeführt werden, von esbuild aber statisch
-   * aufgelöst werden. Im Browser-Bundle genügen leere Stubs.
+   * die im Browser nie ausgeführt werden, von esbuild aber statisch aufgelöst werden.
    */
   const nodeBuiltinBrowserStubPlugin = {
     name: 'node-builtin-browser-stub',
@@ -89,18 +88,14 @@ async function runBuild() {
   };
 
   /**
-   * splitting: true + chunkNames im Root von dist/ (kein Unterordner):
-   * - dist/client.js bleibt winzig (nur Panel-Hülle),
-   * - pdfme + Schemas werden lazy nachgeladen,
-   * - import.meta.url im Lazy-Chunk liegt auf dist/-Ebene, sodass
-   *   new URL("assets/clawpdf-worker-*.js", import.meta.url) exakt auflöst.
+   * Einzelnes, autarkes dist/client.js (kein splitting):
+   * SidelineOS-dev-git-tools (tarPacker.ts) paketiert ausschließlich
+   * plugin.json, dist/client.js, dist/client.css, dist/server.js und migrations/*.sql.
+   * Relative Chunk-Imports in dist/client.js würden dort mit HTTP 404 fehlschlagen.
    */
   await build({
-    entryPoints: { client: path.join(ROOT_DIR, 'src/client.tsx') },
-    outdir: DIST_DIR,
-    entryNames: '[name]',
-    chunkNames: 'pdfme-[name]-[hash]',
-    splitting: true,
+    entryPoints: [path.join(ROOT_DIR, 'src/client.tsx')],
+    outfile: path.join(DIST_DIR, 'client.js'),
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -122,20 +117,12 @@ async function runBuild() {
   const workerDateien = await kopierePdfmeWorkerAssets();
   const clientStat = await fs.stat(path.join(DIST_DIR, 'client.js'));
   const cssStat = await fs.stat(cssZiel);
-  const distEintraege = await fs.readdir(DIST_DIR, { withFileTypes: true });
-  const lazyChunks = [];
-  for (const e of distEintraege) {
-    if (e.isFile() && /^pdfme-[^/]+\.js$/.test(e.name)) {
-      const s = await fs.stat(path.join(DIST_DIR, e.name));
-      lazyChunks.push(`${e.name} (${(s.size / (1024 * 1024)).toFixed(2)} MiB)`);
-    }
-  }
   const workerInfo = workerDateien
     .map((f) => `${f.name} (${(f.size / (1024 * 1024)).toFixed(2)} MiB)`)
     .join(', ');
 
   console.log(
-    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / 1024).toFixed(1)} KiB), Lazy-Chunks: [${lazyChunks.join(', ')}], dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
+    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / (1024 * 1024)).toFixed(2)} MiB), dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
   );
 }
 

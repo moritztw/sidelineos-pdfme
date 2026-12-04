@@ -362,66 +362,64 @@ export function PdfmeDesignerView({
         </div>
       </div>
 
-      {/* PDF-Vorschau: Inline, Vollbild-Overlay (4A) und direkter „Neuer Tab“-Link */}
+      {/* PDF-Vorschau: immer im Vordergrund (z-[60]), auch aus dem Designer-Vollbild heraus */}
       {vorschauUrl && (
-        <div
-          className={
-            vorschauVollbild
-              ? 'fixed inset-0 z-[60] flex flex-col gap-3 bg-sl-canvas p-4'
-              : 'rounded-xl border border-sl-border bg-sl-surface p-4 space-y-3'
-          }
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-            <h3 className="text-sm font-semibold text-sl-heading">Generierte PDF-Vorschau</h3>
-            <div className="flex flex-wrap items-center gap-2">
-              <a
-                href={vorschauUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                In neuem Tab öffnen
-              </a>
-              <button
-                type="button"
-                onClick={() => setVorschauVollbild((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
-              >
-                {vorschauVollbild ? (
-                  <>
-                    <Minimize2 className="h-3.5 w-3.5" />
-                    Verkleinern
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="h-3.5 w-3.5" />
-                    Vollbild
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setVorschauVollbild(false);
-                  setVorschauUrl(null);
-                }}
-                className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-primary hover:bg-sl-elevated"
-              >
-                <X className="h-3.5 w-3.5" />
-                Schließen
-              </button>
-            </div>
-          </div>
-          <iframe
-            title="PDF-Vorschau"
-            src={vorschauUrl}
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
+          <div
             className={
               vorschauVollbild
-                ? 'flex-1 w-full rounded-lg border border-sl-border bg-sl-surface'
-                : 'h-[520px] w-full rounded-lg border border-sl-border bg-sl-canvas'
+                ? 'fixed inset-0 flex flex-col gap-3 bg-sl-canvas p-4'
+                : 'flex h-[85vh] w-full max-w-5xl flex-col gap-3 rounded-xl border border-sl-border bg-sl-surface p-4 shadow-2xl'
             }
-          />
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <h3 className="text-sm font-semibold text-sl-heading">Generierte PDF-Vorschau</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={vorschauUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  In neuem Tab öffnen
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setVorschauVollbild((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
+                >
+                  {vorschauVollbild ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      Verkleinern
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      Vollbild
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVorschauVollbild(false);
+                    setVorschauUrl(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-primary hover:bg-sl-elevated"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Schließen
+                </button>
+              </div>
+            </div>
+            <iframe
+              title="PDF-Vorschau"
+              src={vorschauUrl}
+              className="flex-1 w-full rounded-lg border border-sl-border bg-sl-canvas"
+            />
+          </div>
         </div>
       )}
     </div>

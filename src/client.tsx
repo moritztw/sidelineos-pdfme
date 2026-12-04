@@ -1,32 +1,47 @@
-import { Suspense, lazy, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useState } from 'react';
 import {
   definierePlugin,
   type PluginManifest,
   type PluginSettingsPanelProps,
 } from '@sidelineos/plugin-sdk';
-import { FileText, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import { FileText, RefreshCw, ShieldCheck } from 'lucide-react';
 import manifest from '../plugin.json';
+import { PdfmeDesignerView } from './client/PdfmeDesignerView.tsx';
 import { SPIKE_STANDARD_TEMPLATE, kloneTemplate } from './shared/spikeTemplate.ts';
 
 const STANDARD_KATALOG_URL =
   'https://raw.githubusercontent.com/moritztw/sidelineos-pdfme-catalog/main/catalog.json';
 
-/**
- * Lazy-Chunk-Import: dist/client.js bleibt winzig (~10–25 KiB).
- * @pdfme/ui, @pdfme/generator und @pdfme/schemas werden erst beim Öffnen
- * des Team-Admin-Panels im Browser nachgeladen.
- */
-const LazyPdfmeDesignerView = lazy(() => import('./client/PdfmeDesignerView.tsx'));
+class PluginFehlerGrenze extends Component<
+  { children: ReactNode },
+  { fehlerNachricht: string | null }
+> {
+  state = { fehlerNachricht: null as string | null };
 
-function DesignerLadezustand() {
-  return (
-    <div className="flex h-[520px] items-center justify-center rounded-xl border border-sl-border bg-sl-surface">
-      <div className="flex items-center gap-2.5 text-sm text-sl-muted">
-        <Loader2 className="h-4 w-4 animate-spin text-sl-accent" />
-        <span>pdfme-Editor (v6.2.8) wird geladen…</span>
-      </div>
-    </div>
-  );
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      fehlerNachricht: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    console.error('[sidelineos-pdfme] Render-Fehler:', error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.fehlerNachricht) {
+      return (
+        <div
+          role="alert"
+          className="rounded-xl border border-sl-danger bg-sl-surface p-5 text-sm text-sl-danger-text space-y-2"
+        >
+          <p className="font-semibold">PDF-Editor konnte nicht gerendert werden.</p>
+          <p className="font-mono text-xs">{this.state.fehlerNachricht}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function TeamTemplatesPanel({ team, locale }: PluginSettingsPanelProps) {
@@ -71,15 +86,15 @@ function TeamTemplatesPanel({ team, locale }: PluginSettingsPanelProps) {
         </div>
       </header>
 
-      <Suspense fallback={<DesignerLadezustand />}>
-        <LazyPdfmeDesignerView
+      <PluginFehlerGrenze>
+        <PdfmeDesignerView
           initialTemplate={gespeichertesTemplate}
           readOnly={isReadOnly}
           locale={locale}
           teamName={team.name}
           onSave={setGespeichertesTemplate}
         />
-      </Suspense>
+      </PluginFehlerGrenze>
     </section>
   );
 }

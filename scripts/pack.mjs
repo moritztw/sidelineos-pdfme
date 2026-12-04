@@ -92,16 +92,6 @@ async function packPlugin() {
     }
   }
 
-  // Lazy-Chunks (dist/pdfme-*.js) deterministisch sortiert aufnehmen
-  const distEintraege = await fs.readdir(distDir, { withFileTypes: true });
-  const lazyChunkNamen = distEintraege
-    .filter((e) => e.isFile() && /^pdfme-[^/]+\.js$/.test(e.name))
-    .map((e) => e.name)
-    .sort();
-  for (const chunkName of lazyChunkNamen) {
-    dateien[`dist/${chunkName}`] = await fs.readFile(path.join(distDir, chunkName));
-  }
-
   const assetsDir = path.join(distDir, 'assets');
   try {
     const stat = await fs.stat(assetsDir);

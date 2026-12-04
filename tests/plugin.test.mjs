@@ -94,21 +94,14 @@ test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: system, Team-Admin & S
   assert.equal(sysPanel.target, 'system');
 });
 
-test('dist/client.js ist schlank (Code-Splitting), nutzt Core-Externals und lädt pdfme-Chunk lazy', async () => {
-  const clientPfad = path.join(ROOT_DIR, 'dist/client.js');
-  const bundleCode = await fs.readFile(clientPfad, 'utf8');
-  const clientStat = await fs.stat(clientPfad);
-
-  // Entry-Bundle darf kein schweres pdfme enthalten (< 100 KiB)
-  assert.ok(
-    clientStat.size < 100 * 1024,
-    `dist/client.js ist zu groß (${clientStat.size} Bytes) — Code-Splitting greift nicht`
-  );
+test('dist/client.js ist ein autarkes Einzel-Bundle ohne relative Chunk-Imports (dev-git-tools-kompatibel)', async () => {
+  const bundleCode = await fs.readFile(path.join(ROOT_DIR, 'dist/client.js'), 'utf8');
 
   assert.match(bundleCode, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(bundleCode, /from\s*["']react\/jsx-runtime["']/);
   assert.match(bundleCode, /from\s*["']lucide-react["']/);
-  assert.match(bundleCode, /import\(["']\.\/pdfme-[^"']+\.js["']\)/);
+  // Kritisch: keine relativen Chunk-Imports (./*.js), damit SidelineOS-dev-git-tools nicht 404t
+  assert.doesNotMatch(bundleCode, /from\s*["']\.\/[^"']+\.js["']/);
   assert.match(bundleCode, /\bbg-sl-surface\b/);
   assert.match(bundleCode, /\bbg-sl-canvas\b/);
   assert.match(bundleCode, /\bborder-sl-border\b/);
@@ -117,26 +110,16 @@ test('dist/client.js ist schlank (Code-Splitting), nutzt Core-Externals und läd
   assert.match(bundleCode, /\btext-sl-muted\b/);
   assert.doesNotMatch(bundleCode, /\b(?:bg|text|border)-slate-\d+/);
 
-  // Mindestens ein Lazy-Chunk auf dist/-Ebene + ClawPDF-Worker in dist/assets/
-  const distEintraege = await fs.readdir(path.join(ROOT_DIR, 'dist'));
-  const lazyChunks = distEintraege.filter((f) => /^pdfme-[^/]+\.js$/.test(f));
-  assert.ok(lazyChunks.length >= 1, 'Lazy pdfme-Chunk fehlt in dist/');
-
   const assets = await fs.readdir(path.join(ROOT_DIR, 'dist/assets'));
   const worker = assets.find((f) => /^clawpdf-worker-[^/]+\.js$/.test(f));
   assert.ok(worker, 'ClawPDF-Worker fehlt in dist/assets/');
 });
 
-test('Release-Packaging erzeugt valides USTAR .tar.gz inkl. Lazy-Chunks unter 50 MiB', async () => {
+test('Release-Packaging erzeugt valides USTAR .tar.gz unter dem 50-MiB-Core-Limit', async () => {
   const { erzeugeTarGzBuffer } = await import(path.join(ROOT_DIR, 'scripts/pack.mjs'));
   const manifestBuf = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'));
   const clientBuf = await fs.readFile(path.join(ROOT_DIR, 'dist/client.js'));
   const cssBuf = await fs.readFile(path.join(ROOT_DIR, 'dist/client.css'));
-
-  const distEintraege = await fs.readdir(path.join(ROOT_DIR, 'dist'));
-  const lazyChunks = distEintraege.filter((f) => /^pdfme-[^/]+\.js$/.test(f)).sort();
-  assert.ok(lazyChunks.length >= 1);
-
   const assets = await fs.readdir(path.join(ROOT_DIR, 'dist/assets'));
   const workerName = assets.find((f) => /^clawpdf-worker-[^/]+\.js$/.test(f));
   assert.ok(workerName);
@@ -145,13 +128,8 @@ test('Release-Packaging erzeugt valides USTAR .tar.gz inkl. Lazy-Chunks unter 50
     'plugin.json': manifestBuf,
     'dist/client.js': clientBuf,
     'dist/client.css': cssBuf,
+    [`dist/assets/${workerName}`]: await fs.readFile(path.join(ROOT_DIR, 'dist/assets', workerName)),
   };
-  for (const chunk of lazyChunks) {
-    dateien[`dist/${chunk}`] = await fs.readFile(path.join(ROOT_DIR, 'dist', chunk));
-  }
-  dateien[`dist/assets/${workerName}`] = await fs.readFile(
-    path.join(ROOT_DIR, 'dist/assets', workerName)
-  );
 
   const gz = erzeugeTarGzBuffer(dateien);
   assert.ok(gz.length < 50 * 1024 * 1024, `Archiv überschreitet 50 MiB: ${gz.length} Bytes`);
