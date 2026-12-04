@@ -47,6 +47,17 @@ const GUELTIGE_ICONS = new Set([
 const GUELTIGE_SURFACES = new Set(['app', 'headless', 'system']);
 const GUELTIGE_SCOPES = new Set(['club', 'team', 'global']);
 
+test('package.json pinnt alle @pdfme/*-Pakete exakt ohne Caret/Tilde auf 6.2.8', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  const pdfmePakete = ['@pdfme/common', '@pdfme/generator', '@pdfme/schemas', '@pdfme/ui'];
+
+  for (const name of pdfmePakete) {
+    const version = pkg.dependencies?.[name];
+    assert.equal(version, '6.2.8', `${name} muss exakt auf 6.2.8 gepinnt sein (gefunden: ${version})`);
+    assert.match(version, /^\d+\.\d+\.\d+$/);
+  }
+});
+
 test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: system, Team-Admin & System-Panel)', async () => {
   const raw = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8');
   const manifest = JSON.parse(raw);
@@ -83,12 +94,21 @@ test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: system, Team-Admin & S
   assert.equal(sysPanel.target, 'system');
 });
 
-test('dist/client.js ist ein valides SDK-v2.0-ESM-Bundle mit Core-Externals und sl-Tokens', async () => {
-  const bundleCode = await fs.readFile(path.join(ROOT_DIR, 'dist/client.js'), 'utf8');
+test('dist/client.js ist schlank (Code-Splitting), nutzt Core-Externals und lädt pdfme-Chunk lazy', async () => {
+  const clientPfad = path.join(ROOT_DIR, 'dist/client.js');
+  const bundleCode = await fs.readFile(clientPfad, 'utf8');
+  const clientStat = await fs.stat(clientPfad);
+
+  // Entry-Bundle darf kein schweres pdfme enthalten (< 100 KiB)
+  assert.ok(
+    clientStat.size < 100 * 1024,
+    `dist/client.js ist zu groß (${clientStat.size} Bytes) — Code-Splitting greift nicht`
+  );
 
   assert.match(bundleCode, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(bundleCode, /from\s*["']react\/jsx-runtime["']/);
   assert.match(bundleCode, /from\s*["']lucide-react["']/);
+  assert.match(bundleCode, /import\(["']\.\/pdfme-[^"']+\.js["']\)/);
   assert.match(bundleCode, /\bbg-sl-surface\b/);
   assert.match(bundleCode, /\bbg-sl-canvas\b/);
   assert.match(bundleCode, /\bborder-sl-border\b/);
@@ -97,29 +117,43 @@ test('dist/client.js ist ein valides SDK-v2.0-ESM-Bundle mit Core-Externals und 
   assert.match(bundleCode, /\btext-sl-muted\b/);
   assert.doesNotMatch(bundleCode, /\b(?:bg|text|border)-slate-\d+/);
 
-  // ClawPDF-Worker muss als dist/assets/clawpdf-worker-*.js vorhanden sein
+  // Mindestens ein Lazy-Chunk auf dist/-Ebene + ClawPDF-Worker in dist/assets/
+  const distEintraege = await fs.readdir(path.join(ROOT_DIR, 'dist'));
+  const lazyChunks = distEintraege.filter((f) => /^pdfme-[^/]+\.js$/.test(f));
+  assert.ok(lazyChunks.length >= 1, 'Lazy pdfme-Chunk fehlt in dist/');
+
   const assets = await fs.readdir(path.join(ROOT_DIR, 'dist/assets'));
   const worker = assets.find((f) => /^clawpdf-worker-[^/]+\.js$/.test(f));
   assert.ok(worker, 'ClawPDF-Worker fehlt in dist/assets/');
 });
 
-test('Release-Packaging erzeugt valides USTAR .tar.gz unter dem 50-MiB-Core-Limit', async () => {
+test('Release-Packaging erzeugt valides USTAR .tar.gz inkl. Lazy-Chunks unter 50 MiB', async () => {
   const { erzeugeTarGzBuffer } = await import(path.join(ROOT_DIR, 'scripts/pack.mjs'));
   const manifestBuf = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'));
   const clientBuf = await fs.readFile(path.join(ROOT_DIR, 'dist/client.js'));
   const cssBuf = await fs.readFile(path.join(ROOT_DIR, 'dist/client.css'));
+
+  const distEintraege = await fs.readdir(path.join(ROOT_DIR, 'dist'));
+  const lazyChunks = distEintraege.filter((f) => /^pdfme-[^/]+\.js$/.test(f)).sort();
+  assert.ok(lazyChunks.length >= 1);
+
   const assets = await fs.readdir(path.join(ROOT_DIR, 'dist/assets'));
   const workerName = assets.find((f) => /^clawpdf-worker-[^/]+\.js$/.test(f));
   assert.ok(workerName);
-  const workerBuf = await fs.readFile(path.join(ROOT_DIR, 'dist/assets', workerName));
 
-  const gz = erzeugeTarGzBuffer({
+  const dateien = {
     'plugin.json': manifestBuf,
     'dist/client.js': clientBuf,
     'dist/client.css': cssBuf,
-    [`dist/assets/${workerName}`]: workerBuf,
-  });
+  };
+  for (const chunk of lazyChunks) {
+    dateien[`dist/${chunk}`] = await fs.readFile(path.join(ROOT_DIR, 'dist', chunk));
+  }
+  dateien[`dist/assets/${workerName}`] = await fs.readFile(
+    path.join(ROOT_DIR, 'dist/assets', workerName)
+  );
 
+  const gz = erzeugeTarGzBuffer(dateien);
   assert.ok(gz.length < 50 * 1024 * 1024, `Archiv überschreitet 50 MiB: ${gz.length} Bytes`);
   const sha = crypto.createHash('sha256').update(gz).digest('hex');
   assert.match(sha, /^[a-f0-9]{64}$/);
@@ -144,12 +178,7 @@ test('Release-Packaging erzeugt valides USTAR .tar.gz unter dem 50-MiB-Core-Limi
     offset += Math.ceil(size / 512) * 512;
   }
 
-  assert.deepEqual(eintraege, [
-    'plugin.json',
-    'dist/client.js',
-    'dist/client.css',
-    `dist/assets/${workerName}`,
-  ]);
+  assert.deepEqual(eintraege, Object.keys(dateien));
 });
 
 test('@pdfme/generator erzeugt ein gültiges PDF-Dokument (%PDF-) unter Node.js', async () => {

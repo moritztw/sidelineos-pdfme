@@ -17,6 +17,22 @@ const CORE_IMPORTMAP_EXTERNALS = [
 ];
 
 /**
+ * Entfernt veraltete Lazy-Chunks (pdfme-*.js), ohne parallele Vite-Vorschaudateien zu löschen.
+ */
+async function bereinigeAltePluginChunks() {
+  try {
+    const eintraege = await fs.readdir(DIST_DIR, { withFileTypes: true });
+    for (const eintrag of eintraege) {
+      if (eintrag.isFile() && /^pdfme-[^/]+\.js$/.test(eintrag.name)) {
+        await fs.rm(path.join(DIST_DIR, eintrag.name), { force: true });
+      }
+    }
+  } catch {
+    // dist existiert noch nicht
+  }
+}
+
+/**
  * Kopiert den vorcompilierten ClawPDF-Worker aus @pdfme/converter nach dist/assets/,
  * damit new URL("assets/clawpdf-worker-*.js", import.meta.url) im Core-Bundle-Router auflöst.
  */
@@ -48,6 +64,8 @@ async function kopierePdfmeWorkerAssets() {
 async function runBuild() {
   if (CLEAN_DIST) {
     await fs.rm(DIST_DIR, { recursive: true, force: true });
+  } else {
+    await bereinigeAltePluginChunks();
   }
   await fs.mkdir(DIST_DIR, { recursive: true });
 
@@ -70,9 +88,19 @@ async function runBuild() {
     },
   };
 
+  /**
+   * splitting: true + chunkNames im Root von dist/ (kein Unterordner):
+   * - dist/client.js bleibt winzig (nur Panel-Hülle),
+   * - pdfme + Schemas werden lazy nachgeladen,
+   * - import.meta.url im Lazy-Chunk liegt auf dist/-Ebene, sodass
+   *   new URL("assets/clawpdf-worker-*.js", import.meta.url) exakt auflöst.
+   */
   await build({
-    entryPoints: [path.join(ROOT_DIR, 'src/client.tsx')],
-    outfile: path.join(DIST_DIR, 'client.js'),
+    entryPoints: { client: path.join(ROOT_DIR, 'src/client.tsx') },
+    outdir: DIST_DIR,
+    entryNames: '[name]',
+    chunkNames: 'pdfme-[name]-[hash]',
+    splitting: true,
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -94,12 +122,20 @@ async function runBuild() {
   const workerDateien = await kopierePdfmeWorkerAssets();
   const clientStat = await fs.stat(path.join(DIST_DIR, 'client.js'));
   const cssStat = await fs.stat(cssZiel);
+  const distEintraege = await fs.readdir(DIST_DIR, { withFileTypes: true });
+  const lazyChunks = [];
+  for (const e of distEintraege) {
+    if (e.isFile() && /^pdfme-[^/]+\.js$/.test(e.name)) {
+      const s = await fs.stat(path.join(DIST_DIR, e.name));
+      lazyChunks.push(`${e.name} (${(s.size / (1024 * 1024)).toFixed(2)} MiB)`);
+    }
+  }
   const workerInfo = workerDateien
     .map((f) => `${f.name} (${(f.size / (1024 * 1024)).toFixed(2)} MiB)`)
     .join(', ');
 
   console.log(
-    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / (1024 * 1024)).toFixed(2)} MiB), dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
+    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / 1024).toFixed(1)} KiB), Lazy-Chunks: [${lazyChunks.join(', ')}], dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
   );
 }
 

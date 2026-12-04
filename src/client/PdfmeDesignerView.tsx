@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Plugin, Template } from '@pdfme/common';
 import { generate } from '@pdfme/generator';
 import {
@@ -12,7 +12,16 @@ import {
   text,
 } from '@pdfme/schemas';
 import { Designer, Viewer } from '@pdfme/ui';
-import { Download, Eye, RotateCcw, Save, X } from 'lucide-react';
+import {
+  Download,
+  ExternalLink,
+  Eye,
+  Maximize2,
+  Minimize2,
+  RotateCcw,
+  Save,
+  X,
+} from 'lucide-react';
 import { SPIKE_BEISPIEL_DATEN, kloneTemplate } from '../shared/spikeTemplate.ts';
 
 /** Aktive pdfme-Schema-Plugins für den Phase-0-Designer & Generator. */
@@ -42,6 +51,7 @@ export function PdfmeDesignerView({
   teamName,
   onSave,
 }: PdfmeDesignerViewProps) {
+  const editorWrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const designerRef = useRef<Designer | null>(null);
   const viewerRef = useRef<Viewer | null>(null);
@@ -54,6 +64,8 @@ export function PdfmeDesignerView({
   );
   const [erzeugtPdf, setErzeugtPdf] = useState(false);
   const [vorschauUrl, setVorschauUrl] = useState<string | null>(null);
+  const [designerVollbild, setDesignerVollbild] = useState(false);
+  const [vorschauVollbild, setVorschauVollbild] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -62,6 +74,55 @@ export function PdfmeDesignerView({
       }
     };
   }, [vorschauUrl]);
+
+  // Escape-Taste beendet aktives Vollbild-Overlay (zuerst Vorschau, dann Designer)
+  useEffect(() => {
+    if (!designerVollbild && !vorschauVollbild) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (vorschauVollbild) {
+        setVorschauVollbild(false);
+      } else if (designerVollbild) {
+        setDesignerVollbild(false);
+        if (document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => undefined);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [designerVollbild, vorschauVollbild]);
+
+  // Browser-Fullscreen-Austritt (z. B. über ESC/Browser-Steuerung) synchronisieren
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        // Overlay bleibt nutzbar, solange nicht explizit beendet; bei Austritt optional schließen
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  }, []);
+
+  const toggleDesignerVollbild = useCallback(async () => {
+    const naechsterStatus = !designerVollbild;
+    setDesignerVollbild(naechsterStatus);
+
+    try {
+      if (naechsterStatus) {
+        const ziel = editorWrapperRef.current;
+        if (ziel && typeof ziel.requestFullscreen === 'function' && !document.fullscreenElement) {
+          await ziel.requestFullscreen();
+        }
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Fallback: CSS-Vollbild-Overlay (fixed inset-0) deckt das SidelineOS-Layout bereits vollständig ab
+    }
+  }, [designerVollbild]);
 
   useEffect(() => {
     const domContainer = containerRef.current;
@@ -186,104 +247,185 @@ export function PdfmeDesignerView({
 
   return (
     <div className="space-y-4">
-      {/* Ebene-3 Aktionsleiste */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sl-border bg-sl-surface px-4 py-3">
-        <div className="flex flex-wrap items-center gap-4 text-sm">
-          <div>
-            <span className="text-sl-muted">Modus: </span>
-            <span className="font-mono font-medium text-sl-heading">
-              {readOnly ? 'Viewer (Archiv / Read-Only)' : 'Designer (Bearbeitbar)'}
-            </span>
+      {/* Editor-Wrapper schaltet im Vollbild (4A) per fixed inset-0 über das SidelineOS-Layout */}
+      <div
+        ref={editorWrapperRef}
+        className={
+          designerVollbild
+            ? 'fixed inset-0 z-50 flex flex-col gap-3 bg-sl-canvas p-3'
+            : 'space-y-4'
+        }
+      >
+        {/* Ebene-3 Aktionsleiste */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sl-border bg-sl-surface px-4 py-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-4 text-sm">
+            <div>
+              <span className="text-sl-muted">Modus: </span>
+              <span className="font-mono font-medium text-sl-heading">
+                {readOnly ? 'Viewer (Archiv / Read-Only)' : 'Designer (Bearbeitbar)'}
+              </span>
+            </div>
+            <div>
+              <span className="text-sl-muted">Felder: </span>
+              <span className="font-mono tabular-nums font-medium text-sl-primary">
+                {feldAnzahl}
+              </span>
+            </div>
+            {designerVollbild && (
+              <span className="font-mono text-xs text-sl-muted">
+                Team: {teamName} · ESC zum Beenden
+              </span>
+            )}
           </div>
-          <div>
-            <span className="text-sl-muted">Felder: </span>
-            <span className="font-mono tabular-nums font-medium text-sl-primary">{feldAnzahl}</span>
-          </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {!readOnly && (
-            <>
-              <button
-                type="button"
-                onClick={handleZuruecksetzen}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated"
-              >
-                <RotateCcw className="h-4 w-4" />
-                Zurücksetzen
-              </button>
-              <button
-                type="button"
-                onClick={handleSpeichern}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover"
-              >
-                <Save className="h-4 w-4" />
-                Speichern
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            disabled={erzeugtPdf}
-            onClick={() => void handlePdfErzeugen('vorschau')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50"
-          >
-            <Eye className="h-4 w-4" />
-            {erzeugtPdf ? 'Rendert…' : 'PDF-Vorschau'}
-          </button>
-          <button
-            type="button"
-            disabled={erzeugtPdf}
-            onClick={() => void handlePdfErzeugen('download')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50"
-          >
-            <Download className="h-4 w-4" />
-            PDF laden
-          </button>
-        </div>
-      </div>
-
-      {fehler && (
-        <div
-          role="alert"
-          className="rounded-lg border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text"
-        >
-          {fehler}
-        </div>
-      )}
-
-      {statusMeldung && !fehler && (
-        <div className="rounded-lg border border-sl-border bg-sl-surface px-4 py-2 text-xs font-mono text-sl-success-text">
-          {statusMeldung}
-        </div>
-      )}
-
-      {/* Isolierter @pdfme/ui Mount-Container */}
-      <div className="sideline-pdfme-stage">
-        <div ref={containerRef} className="h-full w-full" />
-      </div>
-
-      {/* Inline-PDF-Vorschau ohne window.open */}
-      {vorschauUrl && (
-        <div className="rounded-xl border border-sl-border bg-sl-surface p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-sl-heading">Generierte PDF-Vorschau</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            {!readOnly && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleZuruecksetzen}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  Zurücksetzen
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSpeichern}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover"
+                >
+                  <Save className="h-4 w-4" />
+                  Speichern
+                </button>
+              </>
+            )}
             <button
               type="button"
-              onClick={() => setVorschauUrl(null)}
-              className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-primary hover:bg-sl-elevated"
+              disabled={erzeugtPdf}
+              onClick={() => void handlePdfErzeugen('vorschau')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50"
             >
-              <X className="h-3.5 w-3.5" />
-              Schließen
+              <Eye className="h-4 w-4" />
+              {erzeugtPdf ? 'Rendert…' : 'PDF-Vorschau'}
             </button>
+            <button
+              type="button"
+              disabled={erzeugtPdf}
+              onClick={() => void handlePdfErzeugen('download')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50"
+            >
+              <Download className="h-4 w-4" />
+              PDF laden
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleDesignerVollbild()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated"
+            >
+              {designerVollbild ? (
+                <>
+                  <Minimize2 className="h-4 w-4" />
+                  Vollbild beenden
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-4 w-4" />
+                  Vollbild
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {fehler && (
+          <div
+            role="alert"
+            className="rounded-lg border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text shrink-0"
+          >
+            {fehler}
+          </div>
+        )}
+
+        {statusMeldung && !fehler && (
+          <div className="rounded-lg border border-sl-border bg-sl-surface px-4 py-2 text-xs font-mono text-sl-success-text shrink-0">
+            {statusMeldung}
+          </div>
+        )}
+
+        {/* Isolierter @pdfme/ui Mount-Container */}
+        <div
+          className={`sideline-pdfme-stage ${
+            designerVollbild ? 'sideline-pdfme-stage--vollbild' : ''
+          }`}
+        >
+          <div ref={containerRef} className="h-full w-full" />
+        </div>
+      </div>
+
+      {/* PDF-Vorschau: Inline, Vollbild-Overlay (4A) und direkter „Neuer Tab“-Link */}
+      {vorschauUrl && (
+        <div
+          className={
+            vorschauVollbild
+              ? 'fixed inset-0 z-[60] flex flex-col gap-3 bg-sl-canvas p-4'
+              : 'rounded-xl border border-sl-border bg-sl-surface p-4 space-y-3'
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <h3 className="text-sm font-semibold text-sl-heading">Generierte PDF-Vorschau</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={vorschauUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                In neuem Tab öffnen
+              </a>
+              <button
+                type="button"
+                onClick={() => setVorschauVollbild((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
+              >
+                {vorschauVollbild ? (
+                  <>
+                    <Minimize2 className="h-3.5 w-3.5" />
+                    Verkleinern
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    Vollbild
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setVorschauVollbild(false);
+                  setVorschauUrl(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-primary hover:bg-sl-elevated"
+              >
+                <X className="h-3.5 w-3.5" />
+                Schließen
+              </button>
+            </div>
           </div>
           <iframe
             title="PDF-Vorschau"
             src={vorschauUrl}
-            className="h-[520px] w-full rounded-lg border border-sl-border bg-sl-canvas"
+            className={
+              vorschauVollbild
+                ? 'flex-1 w-full rounded-lg border border-sl-border bg-sl-surface'
+                : 'h-[520px] w-full rounded-lg border border-sl-border bg-sl-canvas'
+            }
           />
         </div>
       )}
     </div>
   );
 }
+
+export default PdfmeDesignerView;

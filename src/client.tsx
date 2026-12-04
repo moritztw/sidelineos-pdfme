@@ -1,16 +1,33 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import {
   definierePlugin,
   type PluginManifest,
   type PluginSettingsPanelProps,
 } from '@sidelineos/plugin-sdk';
-import { FileText, RefreshCw, ShieldCheck } from 'lucide-react';
+import { FileText, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import manifest from '../plugin.json';
-import { PdfmeDesignerView } from './client/PdfmeDesignerView.tsx';
 import { SPIKE_STANDARD_TEMPLATE, kloneTemplate } from './shared/spikeTemplate.ts';
 
 const STANDARD_KATALOG_URL =
   'https://raw.githubusercontent.com/moritztw/sidelineos-pdfme-catalog/main/catalog.json';
+
+/**
+ * Lazy-Chunk-Import: dist/client.js bleibt winzig (~10–25 KiB).
+ * @pdfme/ui, @pdfme/generator und @pdfme/schemas werden erst beim Öffnen
+ * des Team-Admin-Panels im Browser nachgeladen.
+ */
+const LazyPdfmeDesignerView = lazy(() => import('./client/PdfmeDesignerView.tsx'));
+
+function DesignerLadezustand() {
+  return (
+    <div className="flex h-[520px] items-center justify-center rounded-xl border border-sl-border bg-sl-surface">
+      <div className="flex items-center gap-2.5 text-sm text-sl-muted">
+        <Loader2 className="h-4 w-4 animate-spin text-sl-accent" />
+        <span>pdfme-Editor (v6.2.8) wird geladen…</span>
+      </div>
+    </div>
+  );
+}
 
 function TeamTemplatesPanel({ team, locale }: PluginSettingsPanelProps) {
   const [gespeichertesTemplate, setGespeichertesTemplate] = useState(() =>
@@ -44,7 +61,7 @@ function TeamTemplatesPanel({ team, locale }: PluginSettingsPanelProps) {
               </h1>
               <p className="mt-1 text-sm text-sl-muted">
                 Team-Admin-Bereich zur Gestaltung team-spezifischer PDF-Vorlagen auf Basis von
-                pdfme (Phase-0-Spike).
+                pdfme v6.2.8 (Phase-0-Spike).
               </p>
             </div>
           </div>
@@ -54,13 +71,15 @@ function TeamTemplatesPanel({ team, locale }: PluginSettingsPanelProps) {
         </div>
       </header>
 
-      <PdfmeDesignerView
-        initialTemplate={gespeichertesTemplate}
-        readOnly={isReadOnly}
-        locale={locale}
-        teamName={team.name}
-        onSave={setGespeichertesTemplate}
-      />
+      <Suspense fallback={<DesignerLadezustand />}>
+        <LazyPdfmeDesignerView
+          initialTemplate={gespeichertesTemplate}
+          readOnly={isReadOnly}
+          locale={locale}
+          teamName={team.name}
+          onSave={setGespeichertesTemplate}
+        />
+      </Suspense>
     </section>
   );
 }
