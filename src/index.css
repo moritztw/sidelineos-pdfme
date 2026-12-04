@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@import "./styles.css";
+
+@theme inline {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-sl-canvas: var(--sl-bg-canvas);
+  --color-sl-topbar: var(--sl-bg-topbar);
+  --color-sl-surface: var(--sl-bg-surface);
+  --color-sl-elevated: var(--sl-bg-elevated);
+  --color-sl-border: var(--sl-border);
+  --color-sl-border-strong: var(--sl-border-strong);
+  --color-sl-heading: var(--sl-text-heading);
+  --color-sl-primary: var(--sl-text-primary);
+  --color-sl-muted: var(--sl-text-muted);
+  --color-sl-subtle: var(--sl-text-subtle);
+  --color-sl-accent: var(--sl-accent);
+  --color-sl-accent-hover: var(--sl-accent-hover);
+  --color-sl-accent-contrast: var(--sl-accent-contrast);
+  --color-sl-danger: var(--sl-danger);
+  --color-sl-danger-text: var(--sl-danger-text);
+  --color-sl-success: var(--sl-success);
+  --color-sl-success-text: var(--sl-success-text);
+  --color-sl-warning-text: var(--sl-warning-text);
+}
+
+:root[data-theme="dark"],
+:root {
+  --sl-bg-canvas: #0b0f17;
+  --sl-bg-topbar: #111827;
+  --sl-bg-surface: #131b2b;
+  --sl-bg-elevated: #1c263b;
+  --sl-border: #25324a;
+  --sl-border-strong: #374868;
+  --sl-text-heading: #f8fafc;
+  --sl-text-primary: #e2e8f0;
+  --sl-text-muted: #94a3b8;
+  --sl-text-subtle: #64748b;
+  --sl-accent: #2563eb;
+  --sl-accent-hover: #1d4ed8;
+  --sl-accent-contrast: #ffffff;
+  --sl-danger: #dc2626;
+  --sl-danger-text: #fca5a5;
+  --sl-success: #16a34a;
+  --sl-success-text: #86efac;
+  --sl-warning-text: #fde047;
+}
+
+:root[data-theme="light"] {
+  --sl-bg-canvas: #f8fafc;
+  --sl-bg-topbar: #ffffff;
+  --sl-bg-surface: #ffffff;
+  --sl-bg-elevated: #f1f5f9;
+  --sl-border: #e2e8f0;
+  --sl-border-strong: #cbd5e1;
+  --sl-text-heading: #0f172a;
+  --sl-text-primary: #1e293b;
+  --sl-text-muted: #64748b;
+  --sl-text-subtle: #94a3b8;
+  --sl-accent: #2563eb;
+  --sl-accent-hover: #1d4ed8;
+  --sl-accent-contrast: #ffffff;
+  --sl-danger: #dc2626;
+  --sl-danger-text: #b91c1c;
+  --sl-success: #16a34a;
+  --sl-success-text: #15803d;
+  --sl-warning-text: #a16207;
+}
+
+body {
+  margin: 0;
+  background-color: var(--sl-bg-canvas);
+  color: var(--sl-text-primary);
+  font-family: var(--font-sans);
+}

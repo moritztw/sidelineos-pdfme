@@ -1,0 +1,6 @@
+{
+  "name": "SidelineOS PDFme Plugin",
+  "description": "PDF-Template-Designer und Katalog-Synchronisation für SidelineOS-Core (SDK v2.0) auf Basis von pdfme.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

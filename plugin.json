@@ -1,0 +1,38 @@
+{
+  "id": "pdfme",
+  "name": "PDF-Templates (pdfme)",
+  "kurzbeschreibung": "Team-spezifischer PDF-Template-Designer auf Basis von pdfme mit nachladbarem Katalog.",
+  "version": "0.1.0",
+  "sdkVersion": "2.0",
+  "minCoreVersion": "0.2.0",
+  "author": "moritztw",
+  "repositoryUrl": "https://github.com/moritztw/sidelineos-pdfme",
+  "icon": "layers",
+  "permissions": [
+    "db:plugin-schema",
+    "storage:team-rw",
+    "ui:club-panel",
+    "ui:system-panel"
+  ],
+  "navigation": {
+    "surface": "system",
+    "scopes": ["global", "club", "team"],
+    "settingsPanels": [
+      {
+        "id": "pdfme-templates",
+        "target": "club",
+        "group": "Dokumente",
+        "label": "PDF-Templates",
+        "routeSegment": "pdfme-templates",
+        "requiredTeamRoles": ["TEAM_ADMIN"]
+      },
+      {
+        "id": "pdfme-catalog",
+        "target": "system",
+        "group": "Dokumente",
+        "label": "PDF-Katalog",
+        "routeSegment": "pdfme-catalog"
+      }
+    ]
+  }
+}
