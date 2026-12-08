@@ -197,13 +197,19 @@ test('@pdfme/generator erzeugt ein gültiges PDF-Dokument (%PDF-) unter Node.js'
   assert.ok(bytes.length > 500);
 });
 
-test('Release-Workflow installiert mit --legacy-peer-deps und veröffentlicht plugin.json + .tar.gz', async () => {
+test('plugin.json und package.json sind auf derselben Release-Version (0.2.0) und check:release ist im Workflow verankert', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8'));
   const workflow = await fs.readFile(
     path.join(ROOT_DIR, '.github/workflows/release.yml'),
     'utf8'
   );
+  assert.equal(manifest.version, '0.2.0');
+  assert.equal(pkg.version, manifest.version);
+  assert.ok(pkg.scripts?.['check:release'], 'Script check:release fehlt in package.json');
   assert.match(workflow, /npm ci --legacy-peer-deps/);
   assert.match(workflow, /npm install --legacy-peer-deps/);
+  assert.match(workflow, /npm run check:release/);
   assert.match(workflow, /build-release\/\*\.tar\.gz/);
   assert.match(workflow, /build-release\/plugin\.json/);
 });
