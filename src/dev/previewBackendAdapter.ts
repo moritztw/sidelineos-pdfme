@@ -174,7 +174,8 @@ export function erstelleVorschauBackendStore() {
     }): ApiFetchFn {
       return async (subPfad: string, init: RequestInit = {}): Promise<Response> => {
         const method = (init.method ?? 'GET').toUpperCase();
-        const [rawPfad] = subPfad.split('?');
+        const [rawPfad, queryStr] = subPfad.split('?');
+        const query = new URLSearchParams(queryStr ?? '');
         const pfad = rawPfad === '/' ? '/' : rawPfad.replace(/\/+$/, '');
         const body: Record<string, unknown> =
           typeof init.body === 'string' && init.body.trim() ? JSON.parse(init.body) : {};
@@ -313,6 +314,7 @@ export function erstelleVorschauBackendStore() {
         // Team-/Club-Scope
         // -------------------------------------------------------------------
         const isReadOnly = kontext.team.status === 'ARCHIVED';
+        const aktiveTeamId = query.get('teamId')?.trim() || kontext.team.id;
         const sperrePruefen = () =>
           isReadOnly
             ? jsonResponse(
@@ -330,7 +332,7 @@ export function erstelleVorschauBackendStore() {
 
         if (method === 'GET' && (pfad === '/' || pfad === '/templates')) {
           const gefiltert = teamTemplates
-            .filter((t) => t.teamId === kontext.team.id)
+            .filter((t) => t.clubId === kontext.club.id && t.teamId === aktiveTeamId)
             .map((t) => structuredClone(t));
           return jsonResponse({ templates: gefiltert, isReadOnly });
         }
@@ -349,7 +351,7 @@ export function erstelleVorschauBackendStore() {
             const neu: TeamTemplateDto = {
               id: `tpl-preview-${idZaehler++}`,
               clubId: kontext.club.id,
-              teamId: kontext.team.id,
+              teamId: aktiveTeamId,
               name,
               description: typeof body.description === 'string' ? body.description.trim() : '',
               category: kat,
@@ -396,7 +398,7 @@ export function erstelleVorschauBackendStore() {
           const neu: TeamTemplateDto = {
             id: `tpl-preview-${idZaehler++}`,
             clubId: kontext.club.id,
-            teamId: kontext.team.id,
+            teamId: aktiveTeamId,
             name:
               typeof body.name === 'string' && body.name.trim()
                 ? body.name.trim()
@@ -425,7 +427,7 @@ export function erstelleVorschauBackendStore() {
         if (tplMatch) {
           const id = decodeURIComponent(tplMatch[1]);
           const idx = teamTemplates.findIndex(
-            (t) => t.teamId === kontext.team.id && t.id === id
+            (t) => t.clubId === kontext.club.id && t.teamId === aktiveTeamId && t.id === id
           );
           if (idx === -1) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
 

@@ -139,16 +139,16 @@ function erstelleMockDb() {
       }
 
       // ---- team_templates ----
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE team_id = $1 AND id = $2')) {
-        const row = templates.get(params[1]);
-        return row && row.team_id === params[0]
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
+        const row = templates.get(params[2]);
+        return row && row.club_id === params[0] && row.team_id === params[1]
           ? { rows: [{ ...row }], rowCount: 1 }
           : { rows: [], rowCount: 0 };
       }
 
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE team_id = $1')) {
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2')) {
         const rows = [...templates.values()]
-          .filter((t) => t.team_id === params[0])
+          .filter((t) => t.club_id === params[0] && t.team_id === params[1])
           .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
           .map((t) => ({ ...t }));
         return { rows, rowCount: rows.length };
@@ -232,8 +232,9 @@ function erstelleMockDb() {
         return { rows: [{ ...row }], rowCount: 1 };
       }
 
-      if (norm.startsWith('UPDATE team_templates SET name = $3')) {
+      if (norm.startsWith('UPDATE team_templates SET name = $4')) {
         const [
+          clubId,
           teamId,
           id,
           name,
@@ -247,7 +248,7 @@ function erstelleMockDb() {
           updatedAt,
         ] = params;
         const row = templates.get(id);
-        if (!row || row.team_id !== teamId) return { rows: [], rowCount: 0 };
+        if (!row || row.club_id !== clubId || row.team_id !== teamId) return { rows: [], rowCount: 0 };
         Object.assign(row, {
           name,
           description,
@@ -262,10 +263,10 @@ function erstelleMockDb() {
         return { rows: [{ ...row }], rowCount: 1 };
       }
 
-      if (norm.startsWith('DELETE FROM team_templates WHERE team_id = $1 AND id = $2')) {
-        const row = templates.get(params[1]);
-        if (!row || row.team_id !== params[0]) return { rows: [], rowCount: 0 };
-        templates.delete(params[1]);
+      if (norm.startsWith('DELETE FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
+        const row = templates.get(params[2]);
+        if (!row || row.club_id !== params[0] || row.team_id !== params[1]) return { rows: [], rowCount: 0 };
+        templates.delete(params[2]);
         return { rows: [], rowCount: 1 };
       }
 
@@ -449,10 +450,14 @@ test('Team-Admin CRUD, Mandantentrennung, Archiv-ReadOnly (409) und Copy-on-Impo
     },
   });
 
-  // Reguläres Team-Mitglied (kein TEAM_ADMIN) -> 403
+  // Reguläres Team-Mitglied (kein TEAM_ADMIN, kein CLUB_ADMIN, kein Sysadmin) -> 403
   const memberRes = await plugin.handleRequest(
     { method: 'GET', path: '/templates', scope: 'team', params: {}, query: {}, body: {} },
-    erstelleKontext(db, { effektiveTeamRolle: 'MEMBER', clubRolle: 'CLUB_MEMBER' })
+    erstelleKontext(db, {
+      user: { ...erstelleKontext(db).user, istSysadmin: false },
+      effektiveTeamRolle: 'MEMBER',
+      clubRolle: 'CLUB_MEMBER',
+    })
   );
   assert.equal(memberRes.status, 403);
 
@@ -504,6 +509,25 @@ test('Team-Admin CRUD, Mandantentrennung, Archiv-ReadOnly (409) und Copy-on-Impo
     })
   );
   assert.equal(teamBRes.status, 404);
+
+  // SidelineOS-Core Club-Scope SettingsPanel (ctx.team = null + query.teamId): Zugriff für club-1 OK, club-2 isoliert (404)
+  const clubScopeOk = await plugin.handleRequest(
+    { method: 'GET', path: '/templates', scope: 'club', params: {}, query: { teamId: 'team-a' }, body: {} },
+    erstelleKontext(db, { team: null, clubRolle: 'CLUB_ADMIN', effektiveTeamRolle: 'TEAM_ADMIN' })
+  );
+  assert.equal(clubScopeOk.status, 200);
+  assert.equal(clubScopeOk.body.templates.length, 1);
+
+  const fremdClubRes = await plugin.handleRequest(
+    { method: 'GET', path: `/templates/${tplId}`, scope: 'club', params: {}, query: { teamId: 'team-a' }, body: {} },
+    erstelleKontext(db, {
+      team: null,
+      club: { ...erstelleKontext(db).club, id: 'club-2', name: 'Fremder Verein' },
+      clubRolle: 'CLUB_ADMIN',
+      effektiveTeamRolle: 'TEAM_ADMIN',
+    })
+  );
+  assert.equal(fremdClubRes.status, 404);
 
   // Archiviertes Team: Lesen erlaubt (200), Schreiben blockiert (409)
   const archivCtx = erstelleKontext(db, {

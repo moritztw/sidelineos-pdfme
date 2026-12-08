@@ -127,12 +127,16 @@ function erstelleInMemoryDb() {
       if (norm.startsWith('DELETE FROM catalog_sources WHERE id = $1')) {
         return { rows: [], rowCount: sources.delete(params[0]) ? 1 : 0 };
       }
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE team_id = $1 AND id = $2')) {
-        const row = templates.get(params[1]);
-        return row && row.team_id === params[0] ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 };
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
+        const row = templates.get(params[2]);
+        return row && row.club_id === params[0] && row.team_id === params[1]
+          ? { rows: [{ ...row }], rowCount: 1 }
+          : { rows: [], rowCount: 0 };
       }
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE team_id = $1')) {
-        const rows = [...templates.values()].filter((t) => t.team_id === params[0]).map((t) => ({ ...t }));
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2')) {
+        const rows = [...templates.values()]
+          .filter((t) => t.club_id === params[0] && t.team_id === params[1])
+          .map((t) => ({ ...t }));
         return { rows, rowCount: rows.length };
       }
       if (norm.startsWith('INSERT INTO team_templates') && norm.includes('catalog_source_id')) {
@@ -187,11 +191,11 @@ function erstelleInMemoryDb() {
         templates.set(id, row);
         return { rows: [{ ...row }], rowCount: 1 };
       }
-      if (norm.startsWith('UPDATE team_templates SET name = $3')) {
-        const [teamId, id, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid, updatedAt] =
+      if (norm.startsWith('UPDATE team_templates SET name = $4')) {
+        const [clubId, teamId, id, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid, updatedAt] =
           params;
         const row = templates.get(id);
-        if (!row || row.team_id !== teamId) return { rows: [], rowCount: 0 };
+        if (!row || row.club_id !== clubId || row.team_id !== teamId) return { rows: [], rowCount: 0 };
         Object.assign(row, {
           name,
           description,
@@ -205,10 +209,10 @@ function erstelleInMemoryDb() {
         });
         return { rows: [{ ...row }], rowCount: 1 };
       }
-      if (norm.startsWith('DELETE FROM team_templates WHERE team_id = $1 AND id = $2')) {
-        const row = templates.get(params[1]);
-        if (!row || row.team_id !== params[0]) return { rows: [], rowCount: 0 };
-        templates.delete(params[1]);
+      if (norm.startsWith('DELETE FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
+        const row = templates.get(params[2]);
+        if (!row || row.club_id !== params[0] || row.team_id !== params[1]) return { rows: [], rowCount: 0 };
+        templates.delete(params[2]);
         return { rows: [], rowCount: 1 };
       }
       throw new Error(`Unbekannte Test-SQL: ${norm}`);
@@ -295,9 +299,15 @@ test('pdfmeApi Client-Methoden kommunizieren vertragstreu mit dem echten Phase-2
     hasApprovedCapability: () => false,
   };
 
+  // Exakt wie SidelineOS-Core SettingsPanel (target: 'club'): scope === 'club' und ctx.team === null!
   const sysFetch = baueApiFetchBruecke(plugin, 'system', basisCtx);
-  const teamFetch = baueApiFetchBruecke(plugin, 'club', basisCtx);
-  const archivFetch = baueApiFetchBruecke(plugin, 'club', {
+  const clubPanelFetch = baueApiFetchBruecke(plugin, 'club', {
+    ...basisCtx,
+    team: null,
+    clubRolle: 'CLUB_ADMIN',
+    effektiveTeamRolle: 'TEAM_ADMIN',
+  });
+  const archivFetch = baueApiFetchBruecke(plugin, 'team', {
     ...basisCtx,
     isReadOnly: true,
     team: { ...basisCtx.team, status: 'ARCHIVED' },
@@ -331,46 +341,62 @@ test('pdfmeApi Client-Methoden kommunizieren vertragstreu mit dem echten Phase-2
   await loescheKatalogQuelleApi(sysFetch, eigeneQuelle.id);
   await assert.rejects(() => loescheKatalogQuelleApi(sysFetch, 'official'), PdfmeApiFehler);
 
-  // 2. Team-Flow: Katalog laden, Copy-on-Import, CRUD, Archiv-Sperre
-  const katalog = await ladeKatalogTemplatesApi(teamFetch);
+  // 2. Team-Flow über Club-Scope SettingsPanel (ctx.team === null, teamId per Query-Parameter)
+  const katalog = await ladeKatalogTemplatesApi(clubPanelFetch);
   assert.equal(katalog.templates.length, 3);
 
-  const importiert = await importiereKatalogTemplateApi(teamFetch, {
-    sourceId: 'official',
-    catalogTemplateId: 'roster-default',
-    name: 'Seniors Kaderliste',
-  });
+  const importiert = await importiereKatalogTemplateApi(
+    clubPanelFetch,
+    {
+      sourceId: 'official',
+      catalogTemplateId: 'roster-default',
+      name: 'Seniors Kaderliste',
+    },
+    'team-1'
+  );
   assert.equal(importiert.catalogTemplateId, 'roster-default');
+  assert.equal(importiert.teamId, 'team-1');
 
-  const eigen = await erstelleTeamTemplateApi(teamFetch, {
-    name: 'Trainingsplan',
-    description: 'Wöchentlicher Plan',
-    category: 'general',
-    templateJson: SPIKE_STANDARD_TEMPLATE,
-  });
+  const eigen = await erstelleTeamTemplateApi(
+    clubPanelFetch,
+    {
+      name: 'Trainingsplan',
+      description: 'Wöchentlicher Plan',
+      category: 'general',
+      templateJson: SPIKE_STANDARD_TEMPLATE,
+    },
+    'team-1'
+  );
   assert.equal(eigen.name, 'Trainingsplan');
 
-  const umbenannt = await aktualisiereTeamTemplateApi(teamFetch, eigen.id, {
-    name: 'Trainingsplan 2026',
-  });
+  const umbenannt = await aktualisiereTeamTemplateApi(
+    clubPanelFetch,
+    eigen.id,
+    { name: 'Trainingsplan 2026' },
+    'team-1'
+  );
   assert.equal(umbenannt.name, 'Trainingsplan 2026');
 
-  const teamListe = await ladeTeamTemplatesApi(teamFetch);
+  const teamListe = await ladeTeamTemplatesApi(clubPanelFetch, 'team-1');
   assert.equal(teamListe.templates.length, 2);
   assert.equal(teamListe.isReadOnly, false);
 
   await assert.rejects(
     () =>
-      erstelleTeamTemplateApi(archivFetch, {
-        name: 'Gesperrt',
-        category: 'general',
-        templateJson: SPIKE_STANDARD_TEMPLATE,
-      }),
+      erstelleTeamTemplateApi(
+        archivFetch,
+        {
+          name: 'Gesperrt',
+          category: 'general',
+          templateJson: SPIKE_STANDARD_TEMPLATE,
+        },
+        'team-1'
+      ),
     (err) => err instanceof PdfmeApiFehler && err.status === 409
   );
 
-  await loescheTeamTemplateApi(teamFetch, eigen.id);
-  const nachLoeschen = await ladeTeamTemplatesApi(teamFetch);
+  await loescheTeamTemplateApi(clubPanelFetch, eigen.id, 'team-1');
+  const nachLoeschen = await ladeTeamTemplatesApi(clubPanelFetch, 'team-1');
   assert.equal(nachLoeschen.templates.length, 1);
 });
 

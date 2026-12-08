@@ -189,10 +189,20 @@ export async function ladeKatalogTemplatesApi(
 // Team-/Club-Scope API (/admin/club/pdfme-templates)
 // =============================================================================
 
+function mitTeamQuery(pfad: string, teamId?: string): string {
+  if (!teamId) return pfad;
+  const sep = pfad.includes('?') ? '&' : '?';
+  return `${pfad}${sep}teamId=${encodeURIComponent(teamId)}`;
+}
+
 export async function ladeTeamTemplatesApi(
-  apiFetch: ApiFetchFn
+  apiFetch: ApiFetchFn,
+  teamId?: string
 ): Promise<{ templates: TeamTemplateDto[]; isReadOnly: boolean }> {
-  return apiJson<{ templates: TeamTemplateDto[]; isReadOnly: boolean }>(apiFetch, '/templates');
+  return apiJson<{ templates: TeamTemplateDto[]; isReadOnly: boolean }>(
+    apiFetch,
+    mitTeamQuery('/templates', teamId)
+  );
 }
 
 export async function erstelleTeamTemplateApi(
@@ -204,12 +214,17 @@ export async function erstelleTeamTemplateApi(
     domain?: string;
     templateJson: Template;
     sampleData?: Record<string, string>[];
-  }
+  },
+  teamId?: string
 ): Promise<TeamTemplateDto> {
-  const data = await apiJson<{ template: TeamTemplateDto }>(apiFetch, '/templates', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  const data = await apiJson<{ template: TeamTemplateDto }>(
+    apiFetch,
+    mitTeamQuery('/templates', teamId),
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
   return data.template;
 }
 
@@ -223,11 +238,12 @@ export async function aktualisiereTeamTemplateApi(
     domain?: string;
     templateJson?: Template;
     sampleData?: Record<string, string>[];
-  }
+  },
+  teamId?: string
 ): Promise<TeamTemplateDto> {
   const data = await apiJson<{ template: TeamTemplateDto }>(
     apiFetch,
-    `/templates/${encodeURIComponent(templateId)}`,
+    mitTeamQuery(`/templates/${encodeURIComponent(templateId)}`, teamId),
     {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -238,20 +254,24 @@ export async function aktualisiereTeamTemplateApi(
 
 export async function loescheTeamTemplateApi(
   apiFetch: ApiFetchFn,
-  templateId: string
+  templateId: string,
+  teamId?: string
 ): Promise<void> {
-  await apiJson<{ deleted: boolean }>(apiFetch, `/templates/${encodeURIComponent(templateId)}`, {
-    method: 'DELETE',
-  });
+  await apiJson<{ deleted: boolean }>(
+    apiFetch,
+    mitTeamQuery(`/templates/${encodeURIComponent(templateId)}`, teamId),
+    { method: 'DELETE' }
+  );
 }
 
 export async function importiereKatalogTemplateApi(
   apiFetch: ApiFetchFn,
-  payload: { sourceId: string; catalogTemplateId: string; name?: string }
+  payload: { sourceId: string; catalogTemplateId: string; name?: string },
+  teamId?: string
 ): Promise<TeamTemplateDto> {
   const data = await apiJson<{ template: TeamTemplateDto }>(
     apiFetch,
-    '/templates/import-catalog',
+    mitTeamQuery('/templates/import-catalog', teamId),
     {
       method: 'POST',
       body: JSON.stringify(payload),

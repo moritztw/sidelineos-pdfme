@@ -161,6 +161,7 @@ async function ladeKatalogVersionsMap(
 
 export async function listeTeamTemplates(
   db: PluginDbScope,
+  clubId: string,
   teamId: string,
   deps: PdfmeServerDeps = {}
 ): Promise<TeamTemplateDatensatz[]> {
@@ -170,9 +171,9 @@ export async function listeTeamTemplates(
               sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
               catalog_version, created_by, updated_by, created_at, updated_at
        FROM team_templates
-       WHERE team_id = $1
+       WHERE club_id = $1 AND team_id = $2
        ORDER BY updated_at DESC`,
-      [teamId]
+      [clubId, teamId]
     ),
     ladeKatalogVersionsMap(db, deps),
   ]);
@@ -181,6 +182,7 @@ export async function listeTeamTemplates(
 
 export async function holeTeamTemplate(
   db: PluginDbScope,
+  clubId: string,
   teamId: string,
   templateId: string,
   deps: PdfmeServerDeps = {}
@@ -190,8 +192,8 @@ export async function holeTeamTemplate(
             sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
             catalog_version, created_by, updated_by, created_at, updated_at
      FROM team_templates
-     WHERE team_id = $1 AND id = $2`,
-    [teamId, templateId]
+     WHERE club_id = $1 AND team_id = $2 AND id = $3`,
+    [clubId, teamId, templateId]
   );
   if (!res.rows[0]) return null;
   const versionen = await ladeKatalogVersionsMap(db, deps);
@@ -258,6 +260,7 @@ export async function erstelleTeamTemplate(
 export async function aktualisiereTeamTemplate(
   db: PluginDbScope,
   params: {
+    clubId: string;
     teamId: string;
     templateId: string;
     userUuid: string;
@@ -278,8 +281,8 @@ export async function aktualisiereTeamTemplate(
             sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
             catalog_version, created_by, updated_by, created_at, updated_at
      FROM team_templates
-     WHERE team_id = $1 AND id = $2`,
-    [params.teamId, params.templateId]
+     WHERE club_id = $1 AND team_id = $2 AND id = $3`,
+    [params.clubId, params.teamId, params.templateId]
   );
   const aktuell = bestehend.rows[0];
   if (!aktuell) return null;
@@ -333,20 +336,21 @@ export async function aktualisiereTeamTemplate(
   const now = (deps.now ?? (() => new Date()))();
   const res = await db.query<TeamTemplateDbZeile>(
     `UPDATE team_templates
-     SET name = $3,
-         description = $4,
-         category = $5,
-         domain = $6,
-         template_json = $7::jsonb,
-         sample_data_json = $8::jsonb,
-         base_pdf_storage_key = $9,
-         updated_by = $10,
-         updated_at = $11
-     WHERE team_id = $1 AND id = $2
+     SET name = $4,
+         description = $5,
+         category = $6,
+         domain = $7,
+         template_json = $8::jsonb,
+         sample_data_json = $9::jsonb,
+         base_pdf_storage_key = $10,
+         updated_by = $11,
+         updated_at = $12
+     WHERE club_id = $1 AND team_id = $2 AND id = $3
      RETURNING id, club_id, team_id, name, description, category, domain, template_json,
                sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
                catalog_version, created_by, updated_by, created_at, updated_at`,
     [
+      params.clubId,
       params.teamId,
       params.templateId,
       name,
@@ -366,12 +370,13 @@ export async function aktualisiereTeamTemplate(
 
 export async function loescheTeamTemplate(
   db: PluginDbScope,
+  clubId: string,
   teamId: string,
   templateId: string
 ): Promise<boolean> {
   const res = await db.query(
-    `DELETE FROM team_templates WHERE team_id = $1 AND id = $2`,
-    [teamId, templateId]
+    `DELETE FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3`,
+    [clubId, teamId, templateId]
   );
   return res.rowCount > 0;
 }

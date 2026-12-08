@@ -129,7 +129,7 @@ export function TeamTemplatesPanel({
     setLaedtTeam(true);
     setFehler(null);
     try {
-      const daten = await ladeTeamTemplatesApi(apiFetch);
+      const daten = await ladeTeamTemplatesApi(apiFetch, teamId);
       setTemplates(daten.templates);
       setBackendReadOnly(Boolean(daten.isReadOnly));
     } catch (err) {
@@ -181,21 +181,25 @@ export function TeamTemplatesPanel({
 
   const handleTemplateErstellen = async (event: FormEvent) => {
     event.preventDefault();
-    if (isReadOnly) return;
+    if (isReadOnly || !teamId) return;
     setErstelltGerade(true);
     setFehler(null);
     setHinweis(null);
     try {
       const name = neuName.trim();
       const { templateJson, sampleData } = erstelleBasisTemplate(neuBasis, name);
-      const erstellt = await erstelleTeamTemplateApi(apiFetch, {
-        name,
-        description: neuBeschreibung.trim(),
-        category: neuKategorie,
-        domain: 'core',
-        templateJson,
-        sampleData,
-      });
+      const erstellt = await erstelleTeamTemplateApi(
+        apiFetch,
+        {
+          name,
+          description: neuBeschreibung.trim(),
+          category: neuKategorie,
+          domain: 'core',
+          templateJson,
+          sampleData,
+        },
+        teamId
+      );
       setTemplates((prev) => [erstellt, ...prev]);
       setNeuName('');
       setNeuBeschreibung('');
@@ -212,17 +216,22 @@ export function TeamTemplatesPanel({
 
   const handleTemplateSpeichern = useCallback(
     async (templateJson: Template) => {
-      if (!aktivesTemplate || isReadOnly) return;
+      if (!aktivesTemplate || isReadOnly || !teamId) return;
       setSpeichertEditor(true);
       setFehler(null);
       try {
         const bereinigterName = editorName.trim() || aktivesTemplate.name;
-        const aktualisiert = await aktualisiereTeamTemplateApi(apiFetch, aktivesTemplate.id, {
-          name: bereinigterName,
-          description: editorBeschreibung.trim(),
-          category: editorKategorie,
-          templateJson,
-        });
+        const aktualisiert = await aktualisiereTeamTemplateApi(
+          apiFetch,
+          aktivesTemplate.id,
+          {
+            name: bereinigterName,
+            description: editorBeschreibung.trim(),
+            category: editorKategorie,
+            templateJson,
+          },
+          teamId
+        );
         setAktivesTemplate(aktualisiert);
         setEditorName(aktualisiert.name);
         setEditorBeschreibung(aktualisiert.description);
@@ -232,23 +241,27 @@ export function TeamTemplatesPanel({
         setSpeichertEditor(false);
       }
     },
-    [aktivesTemplate, apiFetch, editorBeschreibung, editorKategorie, editorName, isReadOnly]
+    [aktivesTemplate, apiFetch, editorBeschreibung, editorKategorie, editorName, isReadOnly, teamId]
   );
 
   const handleDuplizieren = async (quelle: TeamTemplateDto) => {
-    if (isReadOnly) return;
+    if (isReadOnly || !teamId) return;
     setAktionId(quelle.id);
     setFehler(null);
     setHinweis(null);
     try {
-      const kopie = await erstelleTeamTemplateApi(apiFetch, {
-        name: `${quelle.name} (Kopie)`.slice(0, 120),
-        description: quelle.description,
-        category: quelle.category,
-        domain: quelle.domain,
-        templateJson: kloneTemplate(quelle.templateJson),
-        sampleData: quelle.sampleData,
-      });
+      const kopie = await erstelleTeamTemplateApi(
+        apiFetch,
+        {
+          name: `${quelle.name} (Kopie)`.slice(0, 120),
+          description: quelle.description,
+          category: quelle.category,
+          domain: quelle.domain,
+          templateJson: kloneTemplate(quelle.templateJson),
+          sampleData: quelle.sampleData,
+        },
+        teamId
+      );
       setTemplates((prev) => [kopie, ...prev]);
       setHinweis(`Kopie „${kopie.name}“ erstellt.`);
     } catch (err) {
@@ -259,12 +272,12 @@ export function TeamTemplatesPanel({
   };
 
   const handleLoeschen = async (templateId: string) => {
-    if (isReadOnly) return;
+    if (isReadOnly || !teamId) return;
     setAktionId(templateId);
     setFehler(null);
     setHinweis(null);
     try {
-      await loescheTeamTemplateApi(apiFetch, templateId);
+      await loescheTeamTemplateApi(apiFetch, templateId, teamId);
       setTemplates((prev) => prev.filter((t) => t.id !== templateId));
       setLoeschBestaetigungId(null);
       setHinweis('Team-Vorlage gelöscht.');
@@ -280,17 +293,21 @@ export function TeamTemplatesPanel({
     catalogTemplateId: string,
     customName?: string
   ) => {
-    if (isReadOnly) return;
+    if (isReadOnly || !teamId) return;
     const key = `${sourceId}:${catalogTemplateId}`;
     setAktionId(key);
     setFehler(null);
     setHinweis(null);
     try {
-      const importiert = await importiereKatalogTemplateApi(apiFetch, {
-        sourceId,
-        catalogTemplateId,
-        ...(customName ? { name: customName } : {}),
-      });
+      const importiert = await importiereKatalogTemplateApi(
+        apiFetch,
+        {
+          sourceId,
+          catalogTemplateId,
+          ...(customName ? { name: customName } : {}),
+        },
+        teamId
+      );
       setTemplates((prev) => [importiert, ...prev]);
       setAnsicht('team');
       oeffneEditor(importiert);
