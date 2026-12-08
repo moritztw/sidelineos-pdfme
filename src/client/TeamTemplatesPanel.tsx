@@ -1,0 +1,970 @@
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import type { Template } from '@pdfme/common';
+import type { PluginSettingsPanelProps } from '@sidelineos/plugin-sdk';
+import {
+  ArrowLeft,
+  Copy,
+  DownloadCloud,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  GUELTIGE_KATALOG_KATEGORIEN,
+  type KatalogKategorie,
+} from '../shared/catalogContract.ts';
+import {
+  SPIKE_BEISPIEL_DATEN,
+  SPIKE_STANDARD_TEMPLATE,
+  kloneTemplate,
+} from '../shared/spikeTemplate.ts';
+import { PdfmeDesignerView } from './PdfmeDesignerView.tsx';
+import {
+  KATEGORIE_LABELS,
+  aktualisiereTeamTemplateApi,
+  erstelleTeamTemplateApi,
+  formatiereZeitpunkt,
+  importiereKatalogTemplateApi,
+  ladeKatalogTemplatesApi,
+  ladeTeamTemplatesApi,
+  loescheTeamTemplateApi,
+  type KatalogTemplateDto,
+  type TeamTemplateDto,
+} from './pdfmeApi.ts';
+
+type BasisVorlageTyp = 'starter' | 'a4-hoch' | 'a4-quer';
+
+function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
+  templateJson: Template;
+  sampleData: Record<string, string>[];
+} {
+  if (typ === 'starter') {
+    return {
+      templateJson: kloneTemplate(SPIKE_STANDARD_TEMPLATE),
+      sampleData: structuredClone(SPIKE_BEISPIEL_DATEN),
+    };
+  }
+  const quer = typ === 'a4-quer';
+  const breite = quer ? 297 : 210;
+  const hoehe = quer ? 210 : 297;
+  const rand = quer ? 12 : 15;
+  return {
+    templateJson: {
+      basePdf: {
+        width: breite,
+        height: hoehe,
+        padding: [rand, rand, rand, rand],
+      },
+      schemas: [
+        [
+          {
+            name: 'documentTitle',
+            type: 'text',
+            content: titel,
+            position: { x: rand, y: rand },
+            width: breite - rand * 2,
+            height: 12,
+            fontSize: 16,
+            fontColor: '#0f172a',
+          },
+        ],
+      ],
+    },
+    sampleData: [{ documentTitle: titel }],
+  };
+}
+
+export function TeamTemplatesPanel({
+  team,
+  locale,
+  apiFetch,
+}: PluginSettingsPanelProps) {
+  const [ansicht, setAnsicht] = useState<'team' | 'katalog'>('team');
+  const [templates, setTemplates] = useState<TeamTemplateDto[]>([]);
+  const [katalogTemplates, setKatalogTemplates] = useState<KatalogTemplateDto[]>([]);
+  const [backendReadOnly, setBackendReadOnly] = useState(false);
+
+  const [laedtTeam, setLaedtTeam] = useState(true);
+  const [laedtKatalog, setLaedtKatalog] = useState(false);
+  const [katalogGeladen, setKatalogGeladen] = useState(false);
+
+  const [fehler, setFehler] = useState<string | null>(null);
+  const [hinweis, setHinweis] = useState<string | null>(null);
+
+  const [suchbegriff, setSuchbegriff] = useState('');
+  const [kategorieFilter, setKategorieFilter] = useState<'alle' | KatalogKategorie>('alle');
+
+  // Formular "Neue Vorlage"
+  const [neuOffen, setNeuOffen] = useState(false);
+  const [neuName, setNeuName] = useState('');
+  const [neuBeschreibung, setNeuBeschreibung] = useState('');
+  const [neuKategorie, setNeuKategorie] = useState<KatalogKategorie>('general');
+  const [neuBasis, setNeuBasis] = useState<BasisVorlageTyp>('starter');
+  const [erstelltGerade, setErstelltGerade] = useState(false);
+
+  // Aktiver Editor
+  const [aktivesTemplate, setAktivesTemplate] = useState<TeamTemplateDto | null>(null);
+  const [editorName, setEditorName] = useState('');
+  const [editorBeschreibung, setEditorBeschreibung] = useState('');
+  const [editorKategorie, setEditorKategorie] = useState<KatalogKategorie>('general');
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [speichertEditor, setSpeichertEditor] = useState(false);
+
+  // Aktionen
+  const [aktionId, setAktionId] = useState<string | null>(null);
+  const [loeschBestaetigungId, setLoeschBestaetigungId] = useState<string | null>(null);
+
+  const isReadOnly = Boolean(team?.status === 'ARCHIVED' || backendReadOnly);
+  const teamId = team?.id ?? null;
+
+  const ladeTeamTemplates = useCallback(async () => {
+    if (!teamId) {
+      setTemplates([]);
+      setLaedtTeam(false);
+      return;
+    }
+    setLaedtTeam(true);
+    setFehler(null);
+    try {
+      const daten = await ladeTeamTemplatesApi(apiFetch);
+      setTemplates(daten.templates);
+      setBackendReadOnly(Boolean(daten.isReadOnly));
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Team-Vorlagen konnten nicht geladen werden.');
+    } finally {
+      setLaedtTeam(false);
+    }
+  }, [apiFetch, teamId]);
+
+  const ladeKatalog = useCallback(async () => {
+    if (!teamId) return;
+    setLaedtKatalog(true);
+    setFehler(null);
+    try {
+      const daten = await ladeKatalogTemplatesApi(apiFetch);
+      setKatalogTemplates(daten.templates);
+      setKatalogGeladen(true);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Katalog konnte nicht geladen werden.');
+    } finally {
+      setLaedtKatalog(false);
+    }
+  }, [apiFetch, teamId]);
+
+  // Bei Team-Wechsel Editor schließen und Team-Liste neu laden
+  useEffect(() => {
+    setAktivesTemplate(null);
+    setLoeschBestaetigungId(null);
+    setNeuOffen(false);
+    setHinweis(null);
+    void ladeTeamTemplates();
+  }, [teamId, ladeTeamTemplates]);
+
+  useEffect(() => {
+    if (ansicht === 'katalog' && !katalogGeladen && teamId) {
+      void ladeKatalog();
+    }
+  }, [ansicht, katalogGeladen, ladeKatalog, teamId]);
+
+  const oeffneEditor = useCallback((tpl: TeamTemplateDto) => {
+    setAktivesTemplate(tpl);
+    setEditorName(tpl.name);
+    setEditorBeschreibung(tpl.description);
+    setEditorKategorie(tpl.category);
+    setEditorDirty(false);
+    setFehler(null);
+    setHinweis(null);
+  }, []);
+
+  const handleTemplateErstellen = async (event: FormEvent) => {
+    event.preventDefault();
+    if (isReadOnly) return;
+    setErstelltGerade(true);
+    setFehler(null);
+    setHinweis(null);
+    try {
+      const name = neuName.trim();
+      const { templateJson, sampleData } = erstelleBasisTemplate(neuBasis, name);
+      const erstellt = await erstelleTeamTemplateApi(apiFetch, {
+        name,
+        description: neuBeschreibung.trim(),
+        category: neuKategorie,
+        domain: 'core',
+        templateJson,
+        sampleData,
+      });
+      setTemplates((prev) => [erstellt, ...prev]);
+      setNeuName('');
+      setNeuBeschreibung('');
+      setNeuKategorie('general');
+      setNeuBasis('starter');
+      setNeuOffen(false);
+      oeffneEditor(erstellt);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Vorlage konnte nicht erstellt werden.');
+    } finally {
+      setErstelltGerade(false);
+    }
+  };
+
+  const handleTemplateSpeichern = useCallback(
+    async (templateJson: Template) => {
+      if (!aktivesTemplate || isReadOnly) return;
+      setSpeichertEditor(true);
+      setFehler(null);
+      try {
+        const bereinigterName = editorName.trim() || aktivesTemplate.name;
+        const aktualisiert = await aktualisiereTeamTemplateApi(apiFetch, aktivesTemplate.id, {
+          name: bereinigterName,
+          description: editorBeschreibung.trim(),
+          category: editorKategorie,
+          templateJson,
+        });
+        setAktivesTemplate(aktualisiert);
+        setEditorName(aktualisiert.name);
+        setEditorBeschreibung(aktualisiert.description);
+        setEditorKategorie(aktualisiert.category);
+        setTemplates((prev) => prev.map((t) => (t.id === aktualisiert.id ? aktualisiert : t)));
+      } finally {
+        setSpeichertEditor(false);
+      }
+    },
+    [aktivesTemplate, apiFetch, editorBeschreibung, editorKategorie, editorName, isReadOnly]
+  );
+
+  const handleDuplizieren = async (quelle: TeamTemplateDto) => {
+    if (isReadOnly) return;
+    setAktionId(quelle.id);
+    setFehler(null);
+    setHinweis(null);
+    try {
+      const kopie = await erstelleTeamTemplateApi(apiFetch, {
+        name: `${quelle.name} (Kopie)`.slice(0, 120),
+        description: quelle.description,
+        category: quelle.category,
+        domain: quelle.domain,
+        templateJson: kloneTemplate(quelle.templateJson),
+        sampleData: quelle.sampleData,
+      });
+      setTemplates((prev) => [kopie, ...prev]);
+      setHinweis(`Kopie „${kopie.name}“ erstellt.`);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Vorlage konnte nicht dupliziert werden.');
+    } finally {
+      setAktionId(null);
+    }
+  };
+
+  const handleLoeschen = async (templateId: string) => {
+    if (isReadOnly) return;
+    setAktionId(templateId);
+    setFehler(null);
+    setHinweis(null);
+    try {
+      await loescheTeamTemplateApi(apiFetch, templateId);
+      setTemplates((prev) => prev.filter((t) => t.id !== templateId));
+      setLoeschBestaetigungId(null);
+      setHinweis('Team-Vorlage gelöscht.');
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Vorlage konnte nicht gelöscht werden.');
+    } finally {
+      setAktionId(null);
+    }
+  };
+
+  const handleKatalogImport = async (
+    sourceId: string,
+    catalogTemplateId: string,
+    customName?: string
+  ) => {
+    if (isReadOnly) return;
+    const key = `${sourceId}:${catalogTemplateId}`;
+    setAktionId(key);
+    setFehler(null);
+    setHinweis(null);
+    try {
+      const importiert = await importiereKatalogTemplateApi(apiFetch, {
+        sourceId,
+        catalogTemplateId,
+        ...(customName ? { name: customName } : {}),
+      });
+      setTemplates((prev) => [importiert, ...prev]);
+      setAnsicht('team');
+      oeffneEditor(importiert);
+      setHinweis(`Vorlage „${importiert.name}“ als eigene Team-Kopie importiert.`);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Katalog-Import fehlgeschlagen.');
+    } finally {
+      setAktionId(null);
+    }
+  };
+
+  const gefilterteTeamTemplates = useMemo(() => {
+    const q = suchbegriff.trim().toLowerCase();
+    return templates.filter((t) => {
+      if (kategorieFilter !== 'alle' && t.category !== kategorieFilter) return false;
+      if (!q) return true;
+      return (
+        t.name.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        KATEGORIE_LABELS[t.category].toLowerCase().includes(q)
+      );
+    });
+  }, [templates, suchbegriff, kategorieFilter]);
+
+  const gefilterteKatalogTemplates = useMemo(() => {
+    const q = suchbegriff.trim().toLowerCase();
+    return katalogTemplates.filter((t) => {
+      if (kategorieFilter !== 'alle' && t.category !== kategorieFilter) return false;
+      if (!q) return true;
+      return (
+        t.name.toLowerCase().includes(q) ||
+        t.descriptionDe.toLowerCase().includes(q) ||
+        t.descriptionEn.toLowerCase().includes(q) ||
+        t.sourceLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [katalogTemplates, suchbegriff, kategorieFilter]);
+
+  if (!team) {
+    return (
+      <section className="sideline-pdfme-root rounded-xl border border-sl-border bg-sl-surface p-6">
+        <h1 className="text-lg font-semibold text-sl-heading">PDF-Templates</h1>
+        <p className="mt-2 text-sm text-sl-muted">
+          Bitte zuerst im oberen Kontext-Wechsler ein aktives Team auswählen. PDF-Vorlagen werden
+          je Team getrennt verwaltet.
+        </p>
+      </section>
+    );
+  }
+
+  // =========================================================================
+  // Editor-Ansicht (aktives Team-Template im @pdfme/ui Designer / Viewer)
+  // =========================================================================
+  if (aktivesTemplate) {
+    const metaGeaendert =
+      editorName.trim() !== aktivesTemplate.name ||
+      editorBeschreibung.trim() !== aktivesTemplate.description ||
+      editorKategorie !== aktivesTemplate.category;
+
+    return (
+      <section className="sideline-pdfme-root space-y-4">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-sl-border pb-4">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setAktivesTemplate(null)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-surface px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Alle Vorlagen
+            </button>
+            <div className="min-w-0">
+              <h1 className="truncate text-lg font-semibold text-sl-heading">
+                {aktivesTemplate.name}
+              </h1>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
+                <span>{team.name}</span>
+                <span aria-hidden="true">·</span>
+                <span>{KATEGORIE_LABELS[aktivesTemplate.category]}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">
+                  Geändert {formatiereZeitpunkt(aktivesTemplate.updatedAt)}
+                </span>
+                {aktivesTemplate.catalogTemplateId && aktivesTemplate.catalogVersion && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">
+                      Katalog-Basis v{aktivesTemplate.catalogVersion}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {(editorDirty || metaGeaendert) && !isReadOnly && (
+            <span className="text-xs font-medium text-sl-warning-text whitespace-nowrap shrink-0">
+              Änderungen im Designer über „Speichern“ sichern
+            </span>
+          )}
+        </header>
+
+        {/* Kompakte Metadaten-Leiste (editierbar bei aktiven Teams) */}
+        {!isReadOnly && (
+          <div className="grid grid-cols-1 gap-3 rounded-xl border border-sl-border bg-sl-surface p-4 md:grid-cols-12">
+            <div className="md:col-span-4 space-y-1">
+              <label htmlFor="pdfme-edit-name" className="block text-xs text-sl-muted">
+                Vorlagenname
+              </label>
+              <input
+                id="pdfme-edit-name"
+                type="text"
+                maxLength={120}
+                value={editorName}
+                onChange={(e) => setEditorName(e.target.value)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm text-sl-primary"
+              />
+            </div>
+            <div className="md:col-span-3 space-y-1">
+              <label htmlFor="pdfme-edit-cat" className="block text-xs text-sl-muted">
+                Kategorie
+              </label>
+              <select
+                id="pdfme-edit-cat"
+                value={editorKategorie}
+                onChange={(e) => setEditorKategorie(e.target.value as KatalogKategorie)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm text-sl-primary"
+              >
+                {GUELTIGE_KATALOG_KATEGORIEN.map((kat) => (
+                  <option key={kat} value={kat}>
+                    {KATEGORIE_LABELS[kat]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="md:col-span-5 space-y-1">
+              <label htmlFor="pdfme-edit-desc" className="block text-xs text-sl-muted">
+                Kurzbeschreibung
+              </label>
+              <input
+                id="pdfme-edit-desc"
+                type="text"
+                maxLength={500}
+                value={editorBeschreibung}
+                onChange={(e) => setEditorBeschreibung(e.target.value)}
+                placeholder="Verwendungszweck im Team…"
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm text-sl-primary"
+              />
+            </div>
+          </div>
+        )}
+
+        {fehler && (
+          <div
+            role="alert"
+            className="rounded-lg border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text"
+          >
+            {fehler}
+          </div>
+        )}
+
+        <PdfmeDesignerView
+          templateId={aktivesTemplate.id}
+          templateName={editorName.trim() || aktivesTemplate.name}
+          initialTemplate={aktivesTemplate.templateJson}
+          sampleData={aktivesTemplate.sampleData}
+          readOnly={isReadOnly}
+          locale={locale}
+          teamName={team.name}
+          saving={speichertEditor}
+          onSave={handleTemplateSpeichern}
+          onDirtyChange={setEditorDirty}
+        />
+      </section>
+    );
+  }
+
+  // =========================================================================
+  // Übersichts-Ansicht (Meine Team-Vorlagen & Katalog-Browser)
+  // =========================================================================
+  return (
+    <section className="sideline-pdfme-root space-y-5">
+      <header className="flex flex-wrap items-start justify-between gap-4 border-b border-sl-border pb-4">
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-sl-heading">
+            PDF-Templates — {team.name}
+          </h1>
+          <p className="text-sm text-sl-muted">
+            Team-spezifische PDF-Vorlagen gestalten oder aus dem Katalog als eigene Kopie
+            übernehmen.
+          </p>
+        </div>
+
+        {!isReadOnly && (
+          <button
+            type="button"
+            onClick={() => {
+              setAnsicht('team');
+              setNeuOffen((prev) => !prev);
+              setFehler(null);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-4 py-2 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            Neue Vorlage
+          </button>
+        )}
+      </header>
+
+      {/* Segmented View Switcher + Filterleiste */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 rounded-lg border border-sl-border bg-sl-surface p-1">
+          <button
+            type="button"
+            onClick={() => setAnsicht('team')}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              ansicht === 'team'
+                ? 'bg-sl-elevated text-sl-heading'
+                : 'text-sl-muted hover:text-sl-primary'
+            }`}
+          >
+            Team-Vorlagen ({templates.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setAnsicht('katalog')}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              ansicht === 'katalog'
+                ? 'bg-sl-elevated text-sl-heading'
+                : 'text-sl-muted hover:text-sl-primary'
+            }`}
+          >
+            Katalog-Vorlagen{katalogGeladen ? ` (${katalogTemplates.length})` : ''}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-56">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sl-muted" />
+            <input
+              type="search"
+              value={suchbegriff}
+              onChange={(e) => setSuchbegriff(e.target.value)}
+              placeholder="Suchen…"
+              className="w-full rounded-lg border border-sl-border bg-sl-surface py-1.5 pl-8 pr-3 text-xs text-sl-primary"
+            />
+          </div>
+
+          <select
+            aria-label="Nach Kategorie filtern"
+            value={kategorieFilter}
+            onChange={(e) => setKategorieFilter(e.target.value as 'alle' | KatalogKategorie)}
+            className="rounded-lg border border-sl-border bg-sl-surface px-2.5 py-1.5 text-xs text-sl-primary"
+          >
+            <option value="alle">Alle Kategorien</option>
+            {GUELTIGE_KATALOG_KATEGORIEN.map((kat) => (
+              <option key={kat} value={kat}>
+                {KATEGORIE_LABELS[kat]}
+              </option>
+            ))}
+          </select>
+
+          {ansicht === 'katalog' && (
+            <button
+              type="button"
+              disabled={laedtKatalog}
+              onClick={() => void ladeKatalog()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-surface px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${laedtKatalog ? 'animate-spin' : ''}`} />
+              Aktualisieren
+            </button>
+          )}
+        </div>
+      </div>
+
+      {fehler && (
+        <div
+          role="alert"
+          className="rounded-lg border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text"
+        >
+          {fehler}
+        </div>
+      )}
+
+      {hinweis && !fehler && (
+        <div className="rounded-lg border border-sl-border bg-sl-surface px-4 py-2.5 text-sm text-sl-success-text">
+          {hinweis}
+        </div>
+      )}
+
+      {/* Formular "Neue Team-Vorlage" */}
+      {neuOffen && !isReadOnly && ansicht === 'team' && (
+        <form
+          onSubmit={(e) => void handleTemplateErstellen(e)}
+          className="rounded-xl border border-sl-border bg-sl-surface p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-sl-heading">Neue Team-Vorlage anlegen</h2>
+            <button
+              type="button"
+              onClick={() => setNeuOffen(false)}
+              className="rounded-md p-1 text-sl-muted hover:bg-sl-elevated hover:text-sl-primary"
+              aria-label="Formular schließen"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
+            <div className="md:col-span-5 space-y-1.5">
+              <label htmlFor="pdfme-new-name" className="block text-xs font-medium text-sl-muted">
+                Name der Vorlage
+              </label>
+              <input
+                id="pdfme-new-name"
+                type="text"
+                required
+                maxLength={120}
+                placeholder="z. B. Spieltags-Kader Seniors"
+                value={neuName}
+                onChange={(e) => setNeuName(e.target.value)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
+              />
+            </div>
+
+            <div className="md:col-span-3 space-y-1.5">
+              <label htmlFor="pdfme-new-cat" className="block text-xs font-medium text-sl-muted">
+                Kategorie
+              </label>
+              <select
+                id="pdfme-new-cat"
+                value={neuKategorie}
+                onChange={(e) => setNeuKategorie(e.target.value as KatalogKategorie)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
+              >
+                {GUELTIGE_KATALOG_KATEGORIEN.map((kat) => (
+                  <option key={kat} value={kat}>
+                    {KATEGORIE_LABELS[kat]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="md:col-span-4 space-y-1.5">
+              <label htmlFor="pdfme-new-base" className="block text-xs font-medium text-sl-muted">
+                Start-Layout
+              </label>
+              <select
+                id="pdfme-new-base"
+                value={neuBasis}
+                onChange={(e) => setNeuBasis(e.target.value as BasisVorlageTyp)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
+              >
+                <option value="starter">A4 Hochformat — SidelineOS Starter-Layout</option>
+                <option value="a4-hoch">A4 Hochformat — Leer (210 × 297 mm)</option>
+                <option value="a4-quer">A4 Querformat — Leer (297 × 210 mm)</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-12 space-y-1.5">
+              <label htmlFor="pdfme-new-desc" className="block text-xs font-medium text-sl-muted">
+                Beschreibung (optional)
+              </label>
+              <input
+                id="pdfme-new-desc"
+                type="text"
+                maxLength={500}
+                placeholder="Wofür wird diese Vorlage im Team genutzt?"
+                value={neuBeschreibung}
+                onChange={(e) => setNeuBeschreibung(e.target.value)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 border-t border-sl-border pt-3">
+            <button
+              type="button"
+              onClick={() => setNeuOffen(false)}
+              className="rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+            >
+              Abbrechen
+            </button>
+            <button
+              type="submit"
+              disabled={erstelltGerade}
+              className="rounded-lg bg-sl-accent px-4 py-1.5 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {erstelltGerade ? 'Erstellt…' : 'Erstellen & im Designer öffnen'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 1: Team-Vorlagenliste */}
+      {ansicht === 'team' ? (
+        <div className="rounded-xl border border-sl-border bg-sl-surface overflow-hidden">
+          {laedtTeam ? (
+            <div className="divide-y divide-sl-border">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="flex items-center justify-between px-5 py-4">
+                  <div className="space-y-2 w-2/3">
+                    <div className="h-4 w-56 rounded bg-sl-elevated" />
+                    <div className="h-3 w-80 max-w-full rounded bg-sl-elevated" />
+                  </div>
+                  <div className="h-8 w-28 rounded bg-sl-elevated" />
+                </div>
+              ))}
+            </div>
+          ) : gefilterteTeamTemplates.length === 0 ? (
+            <div className="px-6 py-12 text-center space-y-3">
+              <p className="text-sm font-medium text-sl-heading">
+                {templates.length === 0
+                  ? `Noch keine PDF-Vorlagen für ${team.name}`
+                  : 'Keine Vorlagen entsprechen dem aktuellen Filter'}
+              </p>
+              <p className="mx-auto max-w-md text-xs text-sl-muted">
+                {templates.length === 0
+                  ? 'Lege eine eigene Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog als bearbeitbare Team-Kopie.'
+                  : 'Filter oder Suchbegriff anpassen, um alle Team-Vorlagen zu sehen.'}
+              </p>
+              {templates.length === 0 && !isReadOnly && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setNeuOffen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3.5 py-2 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Erste Vorlage erstellen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAnsicht('katalog')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3.5 py-2 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+                  >
+                    <DownloadCloud className="h-3.5 w-3.5" />
+                    Aus Katalog importieren
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="divide-y divide-sl-border">
+              {gefilterteTeamTemplates.map((tpl) => {
+                const feldZahl = tpl.templateJson.schemas.reduce((sum, s) => sum + s.length, 0);
+                const beschaeftigt =
+                  aktionId === tpl.id ||
+                  aktionId === `${tpl.catalogSourceId}:${tpl.catalogTemplateId}`;
+
+                return (
+                  <div
+                    key={tpl.id}
+                    className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between hover:bg-sl-elevated/30 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => oeffneEditor(tpl)}
+                        className="text-left font-medium text-sl-heading hover:text-sl-accent transition-colors"
+                      >
+                        {tpl.name}
+                      </button>
+
+                      {tpl.description && (
+                        <p className="text-xs text-sl-muted">{tpl.description}</p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
+                        <span>{KATEGORIE_LABELS[tpl.category]}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">{feldZahl} Felder</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          Geändert {formatiereZeitpunkt(tpl.updatedAt)}
+                        </span>
+                        {tpl.catalogTemplateId && tpl.catalogVersion && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">
+                              Katalog v{tpl.catalogVersion}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {tpl.updateVerfuegbar && tpl.catalogLatestVersion && (
+                        <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs text-sl-warning-text">
+                          <span>
+                            Neue Katalog-Version v{tpl.catalogLatestVersion} verfügbar (lokale
+                            Änderungen bleiben erhalten)
+                          </span>
+                          {!isReadOnly && tpl.catalogSourceId && tpl.catalogTemplateId && (
+                            <button
+                              type="button"
+                              disabled={beschaeftigt}
+                              onClick={() =>
+                                void handleKatalogImport(
+                                  tpl.catalogSourceId!,
+                                  tpl.catalogTemplateId!,
+                                  `${tpl.name} (v${tpl.catalogLatestVersion})`
+                                )
+                              }
+                              className="font-medium underline underline-offset-2 hover:opacity-80 disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              Als neue Kopie importieren
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => oeffneEditor(tpl)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover whitespace-nowrap shrink-0"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        {isReadOnly ? 'Ansehen' : 'Bearbeiten'}
+                      </button>
+
+                      {!isReadOnly && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={beschaeftigt}
+                            onClick={() => void handleDuplizieren(tpl)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                            Duplizieren
+                          </button>
+
+                          {loeschBestaetigungId === tpl.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={beschaeftigt}
+                                onClick={() => void handleLoeschen(tpl.id)}
+                                className="rounded-lg bg-sl-danger px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                              >
+                                Löschen bestätigen
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setLoeschBestaetigungId(null)}
+                                className="rounded-lg border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+                              >
+                                Abbrechen
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={beschaeftigt}
+                              onClick={() => setLoeschBestaetigungId(tpl.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs font-medium text-sl-danger-text hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Löschen
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        /* TAB 2: Katalog-Browser (Copy-on-Import) */
+        <div className="rounded-xl border border-sl-border bg-sl-surface overflow-hidden">
+          {laedtKatalog ? (
+            <div className="divide-y divide-sl-border">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="flex items-center justify-between px-5 py-4">
+                  <div className="space-y-2 w-2/3">
+                    <div className="h-4 w-52 rounded bg-sl-elevated" />
+                    <div className="h-3 w-96 max-w-full rounded bg-sl-elevated" />
+                  </div>
+                  <div className="h-8 w-32 rounded bg-sl-elevated" />
+                </div>
+              ))}
+            </div>
+          ) : gefilterteKatalogTemplates.length === 0 ? (
+            <div className="px-6 py-12 text-center space-y-2">
+              <p className="text-sm font-medium text-sl-heading">
+                {katalogTemplates.length === 0
+                  ? 'Keine Katalog-Vorlagen verfügbar'
+                  : 'Keine Katalog-Vorlagen passen zum Filter'}
+              </p>
+              <p className="mx-auto max-w-md text-xs text-sl-muted">
+                {katalogTemplates.length === 0
+                  ? 'Ein Systemadministrator kann die Katalog-Quellen unter „System-Administration → PDF-Katalog“ prüfen und synchronisieren.'
+                  : 'Suchbegriff oder Kategorie-Filter anpassen.'}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-sl-border">
+              {gefilterteKatalogTemplates.map((eintrag) => {
+                const key = `${eintrag.sourceId}:${eintrag.id}`;
+                const importiertGerade = aktionId === key;
+                const bereitsImTeam = templates.some(
+                  (t) =>
+                    t.catalogSourceId === eintrag.sourceId &&
+                    t.catalogTemplateId === eintrag.id
+                );
+
+                return (
+                  <div
+                    key={key}
+                    className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between hover:bg-sl-elevated/30 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <span className="font-medium text-sl-heading">{eintrag.name}</span>
+                        <span className="font-mono text-xs tabular-nums text-sl-muted">
+                          v{eintrag.version}
+                        </span>
+                        {bereitsImTeam && (
+                          <>
+                            <span aria-hidden="true" className="text-xs text-sl-subtle">
+                              ·
+                            </span>
+                            <span className="text-xs text-sl-success-text">
+                              Bereits als Team-Kopie vorhanden
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-sl-muted">
+                        {locale === 'en' ? eintrag.descriptionEn : eintrag.descriptionDe}
+                      </p>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
+                        <span>{KATEGORIE_LABELS[eintrag.category]}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{eintrag.sourceLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {eintrag.placeholders.length} Platzhalter
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0">
+                      <button
+                        type="button"
+                        disabled={isReadOnly || importiertGerade}
+                        onClick={() => void handleKatalogImport(eintrag.sourceId, eintrag.id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3.5 py-2 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <DownloadCloud className="h-3.5 w-3.5" />
+                        {importiertGerade
+                          ? 'Importiert…'
+                          : bereitsImTeam
+                            ? 'Erneut als Kopie importieren'
+                            : 'Für Team importieren'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export default TeamTemplatesPanel;

@@ -22,10 +22,10 @@ import {
   Save,
   X,
 } from 'lucide-react';
-import { SPIKE_BEISPIEL_DATEN, kloneTemplate } from '../shared/spikeTemplate.ts';
+import { kloneTemplate } from '../shared/spikeTemplate.ts';
 
-/** Aktive pdfme-Schema-Plugins für den Phase-0-Designer & Generator. */
-const PDFME_SCHEMA_PLUGINS: Record<string, Plugin<any>> = {
+/** Registrierte pdfme-6.2.8-Schema-Plugins für Designer, Viewer und PDF-Generator. */
+export const PDFME_SCHEMA_PLUGINS: Record<string, Plugin<any>> = {
   Text: text,
   'Variablen-Text': multiVariableText,
   Tabelle: table,
@@ -36,36 +36,90 @@ const PDFME_SCHEMA_PLUGINS: Record<string, Plugin<any>> = {
   Datum: date,
 };
 
+function zaehleFelder(template: Template): number {
+  return template.schemas.reduce((sum, seite) => sum + seite.length, 0);
+}
+
+/**
+ * Stellt sicher, dass @pdfme/generator und Viewer stets ein valides inputs-Array erhalten.
+ * Fehlen Beispieldaten, werden Fallback-Werte direkt aus den Schema-Definitionen abgeleitet.
+ */
+function erstelleVorschauInputs(
+  template: Template,
+  sampleData?: Record<string, string>[]
+): Record<string, string>[] {
+  if (Array.isArray(sampleData) && sampleData.length > 0) {
+    return sampleData;
+  }
+
+  const fallback: Record<string, string> = {};
+  for (const seite of template.schemas) {
+    for (const feld of seite) {
+      if (!feld || typeof feld !== 'object') continue;
+      if ((feld as { readOnly?: boolean }).readOnly) continue;
+      const name = (feld as { name?: string }).name;
+      if (!name) continue;
+      const content = (feld as { content?: unknown }).content;
+      fallback[name] = typeof content === 'string' ? content : '';
+    }
+  }
+  return [fallback];
+}
+
 export interface PdfmeDesignerViewProps {
+  templateId: string;
+  templateName: string;
   initialTemplate: Template;
+  sampleData?: Record<string, string>[];
   readOnly: boolean;
   locale: 'de' | 'en';
   teamName: string;
-  onSave?: (template: Template) => void;
+  saving?: boolean;
+  onSave?: (template: Template) => Promise<void> | void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function PdfmeDesignerView({
+  templateId,
+  templateName,
   initialTemplate,
+  sampleData,
   readOnly,
   locale,
   teamName,
+  saving = false,
   onSave,
+  onDirtyChange,
 }: PdfmeDesignerViewProps) {
   const editorWrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const designerRef = useRef<Designer | null>(null);
   const viewerRef = useRef<Viewer | null>(null);
+
+  const basisTemplateRef = useRef<Template>(kloneTemplate(initialTemplate));
   const aktuellesTemplateRef = useRef<Template>(kloneTemplate(initialTemplate));
+  const sampleDataRef = useRef<Record<string, string>[] | undefined>(sampleData);
+  const onSaveRef = useRef(onSave);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+
+  onSaveRef.current = onSave;
+  onDirtyChangeRef.current = onDirtyChange;
+  sampleDataRef.current = sampleData;
 
   const [fehler, setFehler] = useState<string | null>(null);
   const [statusMeldung, setStatusMeldung] = useState<string | null>(null);
-  const [feldAnzahl, setFeldAnzahl] = useState<number>(
-    initialTemplate.schemas.reduce((sum, seite) => sum + seite.length, 0)
-  );
+  const [feldAnzahl, setFeldAnzahl] = useState<number>(() => zaehleFelder(initialTemplate));
+  const [ungespeichert, setUngespeichert] = useState(false);
+  const [speichertLokal, setSpeichertLokal] = useState(false);
   const [erzeugtPdf, setErzeugtPdf] = useState(false);
   const [vorschauUrl, setVorschauUrl] = useState<string | null>(null);
   const [designerVollbild, setDesignerVollbild] = useState(false);
   const [vorschauVollbild, setVorschauVollbild] = useState(false);
+
+  const setzeDirty = useCallback((wert: boolean) => {
+    setUngespeichert(wert);
+    onDirtyChangeRef.current?.(wert);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -95,17 +149,6 @@ export function PdfmeDesignerView({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [designerVollbild, vorschauVollbild]);
 
-  // Browser-Fullscreen-Austritt (z. B. über ESC/Browser-Steuerung) synchronisieren
-  useEffect(() => {
-    const handleFullscreenChange = () => {
-      if (!document.fullscreenElement) {
-        // Overlay bleibt nutzbar, solange nicht explizit beendet; bei Austritt optional schließen
-      }
-    };
-    document.addEventListener('fullscreenchange', handleFullscreenChange);
-    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
-  }, []);
-
   const toggleDesignerVollbild = useCallback(async () => {
     const naechsterStatus = !designerVollbild;
     setDesignerVollbild(naechsterStatus);
@@ -120,24 +163,53 @@ export function PdfmeDesignerView({
         await document.exitFullscreen();
       }
     } catch {
-      // Fallback: CSS-Vollbild-Overlay (fixed inset-0) deckt das SidelineOS-Layout bereits vollständig ab
+      // Fallback: CSS-Vollbild-Overlay (fixed inset-0) deckt das SidelineOS-Layout ab
     }
   }, [designerVollbild]);
 
+  const fuehreSpeichernAus = useCallback(
+    async (templateZumSpeichern: Template) => {
+      if (readOnly) return;
+      setFehler(null);
+      setSpeichertLokal(true);
+      try {
+        const geklont = kloneTemplate(templateZumSpeichern);
+        await onSaveRef.current?.(geklont);
+        basisTemplateRef.current = geklont;
+        aktuellesTemplateRef.current = geklont;
+        setzeDirty(false);
+        setStatusMeldung(`Gespeichert (${zaehleFelder(geklont)} Felder).`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setFehler(`Speichern fehlgeschlagen: ${msg}`);
+      } finally {
+        setSpeichertLokal(false);
+      }
+    },
+    [readOnly, setzeDirty]
+  );
+
+  // @pdfme/ui Designer oder Read-Only Viewer bei Template-Wechsel, Modus oder Sprache neu mounten
   useEffect(() => {
     const domContainer = containerRef.current;
     if (!domContainer) return;
 
+    const startTemplate = kloneTemplate(initialTemplate);
+    basisTemplateRef.current = startTemplate;
+    aktuellesTemplateRef.current = startTemplate;
+    setFeldAnzahl(zaehleFelder(startTemplate));
     setFehler(null);
+    setStatusMeldung(null);
+    setzeDirty(false);
+
     let abgebrochen = false;
 
     try {
-      const startTemplate = kloneTemplate(aktuellesTemplateRef.current);
       if (readOnly) {
         const viewer = new Viewer({
           domContainer,
-          template: startTemplate,
-          inputs: SPIKE_BEISPIEL_DATEN,
+          template: kloneTemplate(startTemplate),
+          inputs: erstelleVorschauInputs(startTemplate, sampleDataRef.current),
           plugins: PDFME_SCHEMA_PLUGINS,
           options: { lang: locale },
         });
@@ -149,7 +221,7 @@ export function PdfmeDesignerView({
       } else {
         const designer = new Designer({
           domContainer,
-          template: startTemplate,
+          template: kloneTemplate(startTemplate),
           plugins: PDFME_SCHEMA_PLUGINS,
           options: {
             lang: locale,
@@ -162,12 +234,11 @@ export function PdfmeDesignerView({
         }
         designer.onChangeTemplate((neu) => {
           aktuellesTemplateRef.current = kloneTemplate(neu);
-          setFeldAnzahl(neu.schemas.reduce((sum, seite) => sum + seite.length, 0));
+          setFeldAnzahl(zaehleFelder(neu));
+          setzeDirty(true);
         });
         designer.onSaveTemplate((gespeichert) => {
-          aktuellesTemplateRef.current = kloneTemplate(gespeichert);
-          onSave?.(aktuellesTemplateRef.current);
-          setStatusMeldung('Template lokal im Phase-0-State gesichert.');
+          void fuehreSpeichernAus(gespeichert);
         });
         designerRef.current = designer;
       }
@@ -183,25 +254,23 @@ export function PdfmeDesignerView({
       viewerRef.current?.destroy();
       viewerRef.current = null;
     };
-  }, [readOnly, locale, onSave]);
+    // initialTemplate bewusst nur bei templateId-Wechsel neu übernehmen, damit Parent-Updates den Designer nicht zurücksetzen
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [templateId, readOnly, locale, fuehreSpeichernAus, setzeDirty]);
 
-  const handleSpeichern = () => {
+  const handleSpeichernKlick = () => {
     if (readOnly || !designerRef.current) return;
-    const aktuell = kloneTemplate(designerRef.current.getTemplate());
-    aktuellesTemplateRef.current = aktuell;
-    onSave?.(aktuell);
-    setStatusMeldung(
-      `Template gespeichert (${aktuell.schemas.reduce((s, p) => s + p.length, 0)} Felder).`
-    );
+    void fuehreSpeichernAus(designerRef.current.getTemplate());
   };
 
   const handleZuruecksetzen = () => {
     if (readOnly || !designerRef.current) return;
-    const basis = kloneTemplate(initialTemplate);
+    const basis = kloneTemplate(basisTemplateRef.current);
     aktuellesTemplateRef.current = basis;
     designerRef.current.updateTemplate(basis);
-    setFeldAnzahl(basis.schemas.reduce((sum, seite) => sum + seite.length, 0));
-    setStatusMeldung('Standard-Template wiederhergestellt.');
+    setFeldAnzahl(zaehleFelder(basis));
+    setzeDirty(false);
+    setStatusMeldung('Auf den zuletzt gespeicherten Stand zurückgesetzt.');
   };
 
   const handlePdfErzeugen = async (modus: 'vorschau' | 'download') => {
@@ -211,10 +280,11 @@ export function PdfmeDesignerView({
       const quelle = designerRef.current
         ? designerRef.current.getTemplate()
         : aktuellesTemplateRef.current;
+      const geklont = kloneTemplate(quelle);
 
       const pdfBytes = await generate({
-        template: kloneTemplate(quelle),
-        inputs: SPIKE_BEISPIEL_DATEN,
+        template: geklont,
+        inputs: erstelleVorschauInputs(geklont, sampleDataRef.current),
         plugins: PDFME_SCHEMA_PLUGINS,
       });
 
@@ -222,9 +292,14 @@ export function PdfmeDesignerView({
       const url = URL.createObjectURL(blob);
 
       if (modus === 'download') {
+        const sichererDateiname = `${teamName}-${templateName}`
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 64);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `sidelineos-${teamName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.pdf`;
+        link.download = `${sichererDateiname || 'sidelineos-template'}.pdf`;
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -245,9 +320,10 @@ export function PdfmeDesignerView({
     }
   };
 
+  const istSpeichernd = saving || speichertLokal;
+
   return (
     <div className="space-y-4">
-      {/* Editor-Wrapper schaltet im Vollbild (4A) per fixed inset-0 über das SidelineOS-Layout */}
       <div
         ref={editorWrapperRef}
         className={
@@ -256,25 +332,26 @@ export function PdfmeDesignerView({
             : 'space-y-4'
         }
       >
-        {/* Ebene-3 Aktionsleiste */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sl-border bg-sl-surface px-4 py-3 shrink-0">
-          <div className="flex flex-wrap items-center gap-4 text-sm">
-            <div>
-              <span className="text-sl-muted">Modus: </span>
-              <span className="font-mono font-medium text-sl-heading">
-                {readOnly ? 'Viewer (Archiv / Read-Only)' : 'Designer (Bearbeitbar)'}
-              </span>
-            </div>
-            <div>
-              <span className="text-sl-muted">Felder: </span>
-              <span className="font-mono tabular-nums font-medium text-sl-primary">
-                {feldAnzahl}
-              </span>
-            </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
+            <span className="font-medium text-sl-heading">
+              {readOnly ? 'Viewer (Read-Only)' : 'Designer'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums text-sl-primary">{feldAnzahl} Felder</span>
+            {ungespeichert && !readOnly && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-sl-warning-text">Ungespeicherte Änderungen</span>
+              </>
+            )}
             {designerVollbild && (
-              <span className="font-mono text-xs text-sl-muted">
-                Team: {teamName} · ESC zum Beenden
-              </span>
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono text-sl-muted">
+                  {templateName} ({teamName}) · ESC zum Beenden
+                </span>
+              </>
             )}
           </div>
 
@@ -283,19 +360,21 @@ export function PdfmeDesignerView({
               <>
                 <button
                   type="button"
+                  disabled={!ungespeichert || istSpeichernd}
                   onClick={handleZuruecksetzen}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="h-4 w-4" />
                   Zurücksetzen
                 </button>
                 <button
                   type="button"
-                  onClick={handleSpeichern}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover"
+                  disabled={istSpeichernd}
+                  onClick={handleSpeichernKlick}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <Save className="h-4 w-4" />
-                  Speichern
+                  {istSpeichernd ? 'Speichert…' : 'Speichern'}
                 </button>
               </>
             )}
@@ -303,7 +382,7 @@ export function PdfmeDesignerView({
               type="button"
               disabled={erzeugtPdf}
               onClick={() => void handlePdfErzeugen('vorschau')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Eye className="h-4 w-4" />
               {erzeugtPdf ? 'Rendert…' : 'PDF-Vorschau'}
@@ -312,7 +391,7 @@ export function PdfmeDesignerView({
               type="button"
               disabled={erzeugtPdf}
               onClick={() => void handlePdfErzeugen('download')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Download className="h-4 w-4" />
               PDF laden
@@ -320,7 +399,7 @@ export function PdfmeDesignerView({
             <button
               type="button"
               onClick={() => void toggleDesignerVollbild()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
             >
               {designerVollbild ? (
                 <>
@@ -347,12 +426,11 @@ export function PdfmeDesignerView({
         )}
 
         {statusMeldung && !fehler && (
-          <div className="rounded-lg border border-sl-border bg-sl-surface px-4 py-2 text-xs font-mono text-sl-success-text shrink-0">
+          <div className="rounded-lg border border-sl-border bg-sl-surface px-4 py-2 text-xs text-sl-success-text shrink-0">
             {statusMeldung}
           </div>
         )}
 
-        {/* Isolierter @pdfme/ui Mount-Container */}
         <div
           className={`sideline-pdfme-stage ${
             designerVollbild ? 'sideline-pdfme-stage--vollbild' : ''
@@ -362,7 +440,6 @@ export function PdfmeDesignerView({
         </div>
       </div>
 
-      {/* PDF-Vorschau: immer im Vordergrund (z-[60]), auch aus dem Designer-Vollbild heraus */}
       {vorschauUrl && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
           <div
@@ -373,13 +450,15 @@ export function PdfmeDesignerView({
             }
           >
             <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <h3 className="text-sm font-semibold text-sl-heading">Generierte PDF-Vorschau</h3>
+              <h3 className="text-sm font-semibold text-sl-heading">
+                PDF-Vorschau — {templateName}
+              </h3>
               <div className="flex flex-wrap items-center gap-2">
                 <a
                   href={vorschauUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   In neuem Tab öffnen
@@ -387,7 +466,7 @@ export function PdfmeDesignerView({
                 <button
                   type="button"
                   onClick={() => setVorschauVollbild((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
                 >
                   {vorschauVollbild ? (
                     <>
@@ -407,7 +486,7 @@ export function PdfmeDesignerView({
                     setVorschauVollbild(false);
                     setVorschauUrl(null);
                   }}
-                  className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-primary hover:bg-sl-elevated"
+                  className="inline-flex items-center gap-1 rounded-md border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
                 >
                   <X className="h-3.5 w-3.5" />
                   Schließen

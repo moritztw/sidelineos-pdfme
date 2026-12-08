@@ -1,0 +1,416 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+import { erstellePdfmeBackendPlugin } from '../dist/server.js';
+import {
+  PdfmeApiFehler,
+  aktualisiereKatalogQuelleApi,
+  aktualisiereTeamTemplateApi,
+  erstelleKatalogQuelleApi,
+  erstelleTeamTemplateApi,
+  importiereKatalogTemplateApi,
+  ladeKatalogQuellen,
+  ladeKatalogTemplatesApi,
+  ladeTeamTemplatesApi,
+  loescheKatalogQuelleApi,
+  loescheTeamTemplateApi,
+  synchronisiereAlleQuellenApi,
+  synchronisiereQuelleApi,
+} from '../src/client/pdfmeApi.ts';
+import { erstelleVorschauBackendStore } from '../src/dev/previewBackendAdapter.ts';
+import { SPIKE_STANDARD_TEMPLATE } from '../src/shared/spikeTemplate.ts';
+
+const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+const CATALOG_REPO_DIR = path.join(ROOT_DIR, 'catalog-repo');
+const PUBLIC_DNS = async () => [{ address: '185.199.108.133', family: 4 }];
+
+function erstelleInMemoryDb() {
+  const sources = new Map();
+  const templates = new Map();
+
+  return {
+    schemaName: 'plugin_pdfme',
+    async query(sql, params = []) {
+      const norm = sql.replace(/\s+/g, ' ').trim();
+      if (norm.startsWith('INSERT INTO catalog_sources') && norm.includes('ON CONFLICT (id) DO NOTHING')) {
+        const [id, label, url, ttl] = params;
+        if (!sources.has(id)) {
+          sources.set(id, {
+            id,
+            label,
+            url,
+            kind: 'official',
+            enabled: true,
+            cache_ttl_minutes: ttl,
+            etag: null,
+            last_fetched_at: null,
+            last_error: null,
+            cached_catalog_json: null,
+            created_at: new Date('2026-12-08T00:00:00.000Z').toISOString(),
+          });
+        }
+        return { rows: [], rowCount: 1 };
+      }
+      if (norm.startsWith('SELECT id FROM catalog_sources WHERE url = $1')) {
+        const rows = [...sources.values()].filter((s) => s.url === params[0]).map((s) => ({ id: s.id }));
+        return { rows, rowCount: rows.length };
+      }
+      if (norm.startsWith('INSERT INTO catalog_sources') && norm.includes('RETURNING')) {
+        const [id, label, url, ttl] = params;
+        const row = {
+          id,
+          label,
+          url,
+          kind: 'custom',
+          enabled: true,
+          cache_ttl_minutes: ttl,
+          etag: null,
+          last_fetched_at: null,
+          last_error: null,
+          cached_catalog_json: null,
+          created_at: new Date().toISOString(),
+        };
+        sources.set(id, row);
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM catalog_sources WHERE id = $1 AND enabled = TRUE')) {
+        const row = sources.get(params[0]);
+        return row && row.enabled ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM catalog_sources WHERE id = $1')) {
+        const row = sources.get(params[0]);
+        return row ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM catalog_sources WHERE enabled = TRUE')) {
+        const rows = [...sources.values()].filter((s) => s.enabled).map((s) => ({ ...s }));
+        return { rows, rowCount: rows.length };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM catalog_sources')) {
+        const rows = [...sources.values()].map((s) => ({ ...s }));
+        return { rows, rowCount: rows.length };
+      }
+      if (norm.startsWith('UPDATE catalog_sources SET label = $2')) {
+        const [id, label, url, enabled, ttl, urlGeaendert] = params;
+        const row = sources.get(id);
+        if (!row) return { rows: [], rowCount: 0 };
+        Object.assign(row, { label, url, enabled, cache_ttl_minutes: ttl });
+        if (urlGeaendert) {
+          Object.assign(row, { etag: null, last_fetched_at: null, cached_catalog_json: null, last_error: null });
+        }
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('UPDATE catalog_sources SET last_fetched_at = $2')) {
+        const [id, lastFetchedAt, etag] = params;
+        const row = sources.get(id);
+        if (!row) return { rows: [], rowCount: 0 };
+        Object.assign(row, { last_fetched_at: lastFetchedAt, last_error: null, etag });
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('UPDATE catalog_sources SET etag = $2')) {
+        const [id, etag, lastFetchedAt, jsonStr] = params;
+        const row = sources.get(id);
+        if (!row) return { rows: [], rowCount: 0 };
+        Object.assign(row, {
+          etag,
+          last_fetched_at: lastFetchedAt,
+          last_error: null,
+          cached_catalog_json: JSON.parse(jsonStr),
+        });
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('UPDATE catalog_sources SET last_error = $2')) {
+        const row = sources.get(params[0]);
+        if (row) row.last_error = params[1];
+        return { rows: [], rowCount: row ? 1 : 0 };
+      }
+      if (norm.startsWith('DELETE FROM catalog_sources WHERE id = $1')) {
+        return { rows: [], rowCount: sources.delete(params[0]) ? 1 : 0 };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE team_id = $1 AND id = $2')) {
+        const row = templates.get(params[1]);
+        return row && row.team_id === params[0] ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE team_id = $1')) {
+        const rows = [...templates.values()].filter((t) => t.team_id === params[0]).map((t) => ({ ...t }));
+        return { rows, rowCount: rows.length };
+      }
+      if (norm.startsWith('INSERT INTO team_templates') && norm.includes('catalog_source_id')) {
+        const [id, club_id, team_id, name, description, category, domain, tplJson, sampleJson, cs, ct, cv, userUuid] =
+          params;
+        const now = new Date().toISOString();
+        const row = {
+          id,
+          club_id,
+          team_id,
+          name,
+          description,
+          category,
+          domain,
+          template_json: JSON.parse(tplJson),
+          sample_data_json: JSON.parse(sampleJson),
+          base_pdf_storage_key: null,
+          catalog_source_id: cs,
+          catalog_template_id: ct,
+          catalog_version: cv,
+          created_by: userUuid,
+          updated_by: userUuid,
+          created_at: now,
+          updated_at: now,
+        };
+        templates.set(id, row);
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('INSERT INTO team_templates')) {
+        const [id, club_id, team_id, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid] =
+          params;
+        const now = new Date().toISOString();
+        const row = {
+          id,
+          club_id,
+          team_id,
+          name,
+          description,
+          category,
+          domain,
+          template_json: JSON.parse(tplJson),
+          sample_data_json: JSON.parse(sampleJson),
+          base_pdf_storage_key: baseKey,
+          catalog_source_id: null,
+          catalog_template_id: null,
+          catalog_version: null,
+          created_by: userUuid,
+          updated_by: userUuid,
+          created_at: now,
+          updated_at: now,
+        };
+        templates.set(id, row);
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('UPDATE team_templates SET name = $3')) {
+        const [teamId, id, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid, updatedAt] =
+          params;
+        const row = templates.get(id);
+        if (!row || row.team_id !== teamId) return { rows: [], rowCount: 0 };
+        Object.assign(row, {
+          name,
+          description,
+          category,
+          domain,
+          template_json: JSON.parse(tplJson),
+          sample_data_json: JSON.parse(sampleJson),
+          base_pdf_storage_key: baseKey,
+          updated_by: userUuid,
+          updated_at: updatedAt,
+        });
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('DELETE FROM team_templates WHERE team_id = $1 AND id = $2')) {
+        const row = templates.get(params[1]);
+        if (!row || row.team_id !== params[0]) return { rows: [], rowCount: 0 };
+        templates.delete(params[1]);
+        return { rows: [], rowCount: 1 };
+      }
+      throw new Error(`Unbekannte Test-SQL: ${norm}`);
+    },
+  };
+}
+
+function baueApiFetchBruecke(plugin, scope, ctx) {
+  return async (subPfad, init = {}) => {
+    const [pfad, queryStr] = subPfad.split('?');
+    const query = Object.fromEntries(new URLSearchParams(queryStr ?? ''));
+    const body = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : {};
+    const antwort = await plugin.handleRequest(
+      { method: init.method ?? 'GET', path: pfad, scope, params: {}, query, body },
+      ctx
+    );
+    return new Response(JSON.stringify(antwort.body), {
+      status: antwort.status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+}
+
+test('pdfmeApi Client-Methoden kommunizieren vertragstreu mit dem echten Phase-2-Backend', async () => {
+  const db = erstelleInMemoryDb();
+  const catalogRaw = await fs.readFile(path.join(CATALOG_REPO_DIR, 'catalog.json'), 'utf8');
+  const rosterRaw = await fs.readFile(
+    path.join(CATALOG_REPO_DIR, 'templates/roster-default/template.json'),
+    'utf8'
+  );
+  const sampleRaw = await fs.readFile(
+    path.join(CATALOG_REPO_DIR, 'templates/roster-default/sample-data.json'),
+    'utf8'
+  );
+
+  const plugin = erstellePdfmeBackendPlugin({
+    dnsLookup: PUBLIC_DNS,
+    fetchFn: async (url) => {
+      const u = String(url);
+      if (u.endsWith('/catalog.json')) {
+        return new Response(catalogRaw, { status: 200, headers: { etag: '"e2e-v1"' } });
+      }
+      if (u.endsWith('/templates/roster-default/template.json')) {
+        return new Response(rosterRaw, { status: 200 });
+      }
+      if (u.endsWith('/templates/roster-default/sample-data.json')) {
+        return new Response(sampleRaw, { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+
+  const basisCtx = {
+    pluginId: 'pdfme',
+    manifest: { id: 'pdfme' },
+    db,
+    user: {
+      uuid: 'u-1',
+      benutzername: 'admin',
+      vollerName: 'Admin',
+      email: 'admin@example.org',
+      istSysadmin: true,
+      preferredLocale: 'de',
+      metadata: {},
+      erstelltAm: '2026-01-01T00:00:00.000Z',
+    },
+    locale: 'de',
+    club: { id: 'club-1', slug: 'lions', name: 'Lions', metadata: {}, erstelltAm: '2026-01-01T00:00:00.000Z' },
+    team: {
+      id: 'team-1',
+      clubId: 'club-1',
+      slug: 'seniors',
+      name: 'Seniors',
+      status: 'ACTIVE',
+      akzentFarbe: '#2563eb',
+      metadata: {},
+      erstelltAm: '2026-01-01T00:00:00.000Z',
+    },
+    isReadOnly: false,
+    clubRolle: 'CLUB_MEMBER',
+    effektiveTeamRolle: 'TEAM_ADMIN',
+    userGroups: [],
+    hasPermission: () => true,
+    hasApprovedCapability: () => false,
+  };
+
+  const sysFetch = baueApiFetchBruecke(plugin, 'system', basisCtx);
+  const teamFetch = baueApiFetchBruecke(plugin, 'club', basisCtx);
+  const archivFetch = baueApiFetchBruecke(plugin, 'club', {
+    ...basisCtx,
+    isReadOnly: true,
+    team: { ...basisCtx.team, status: 'ARCHIVED' },
+  });
+
+  // 1. System-Katalog-Flow
+  const initialQuellen = await ladeKatalogQuellen(sysFetch);
+  assert.equal(initialQuellen.length, 1);
+  assert.equal(initialQuellen[0].id, 'official');
+
+  const eigeneQuelle = await erstelleKatalogQuelleApi(sysFetch, {
+    label: 'Vereins-Katalog',
+    url: 'https://example.org/custom/catalog.json',
+    cacheTtlMinutes: 60,
+  });
+  assert.equal(eigeneQuelle.kind, 'custom');
+
+  const geaendert = await aktualisiereKatalogQuelleApi(sysFetch, eigeneQuelle.id, {
+    enabled: false,
+    cacheTtlMinutes: 45,
+  });
+  assert.equal(geaendert.enabled, false);
+  assert.equal(geaendert.cacheTtlMinutes, 45);
+
+  const einzelSync = await synchronisiereQuelleApi(sysFetch, 'official');
+  assert.equal(einzelSync.source.templateCount, 3);
+
+  const alleSync = await synchronisiereAlleQuellenApi(sysFetch);
+  assert.equal(alleSync.results.length, 1); // nur aktive Quellen
+
+  await loescheKatalogQuelleApi(sysFetch, eigeneQuelle.id);
+  await assert.rejects(() => loescheKatalogQuelleApi(sysFetch, 'official'), PdfmeApiFehler);
+
+  // 2. Team-Flow: Katalog laden, Copy-on-Import, CRUD, Archiv-Sperre
+  const katalog = await ladeKatalogTemplatesApi(teamFetch);
+  assert.equal(katalog.templates.length, 3);
+
+  const importiert = await importiereKatalogTemplateApi(teamFetch, {
+    sourceId: 'official',
+    catalogTemplateId: 'roster-default',
+    name: 'Seniors Kaderliste',
+  });
+  assert.equal(importiert.catalogTemplateId, 'roster-default');
+
+  const eigen = await erstelleTeamTemplateApi(teamFetch, {
+    name: 'Trainingsplan',
+    description: 'Wöchentlicher Plan',
+    category: 'general',
+    templateJson: SPIKE_STANDARD_TEMPLATE,
+  });
+  assert.equal(eigen.name, 'Trainingsplan');
+
+  const umbenannt = await aktualisiereTeamTemplateApi(teamFetch, eigen.id, {
+    name: 'Trainingsplan 2026',
+  });
+  assert.equal(umbenannt.name, 'Trainingsplan 2026');
+
+  const teamListe = await ladeTeamTemplatesApi(teamFetch);
+  assert.equal(teamListe.templates.length, 2);
+  assert.equal(teamListe.isReadOnly, false);
+
+  await assert.rejects(
+    () =>
+      erstelleTeamTemplateApi(archivFetch, {
+        name: 'Gesperrt',
+        category: 'general',
+        templateJson: SPIKE_STANDARD_TEMPLATE,
+      }),
+    (err) => err instanceof PdfmeApiFehler && err.status === 409
+  );
+
+  await loescheTeamTemplateApi(teamFetch, eigen.id);
+  const nachLoeschen = await ladeTeamTemplatesApi(teamFetch);
+  assert.equal(nachLoeschen.templates.length, 1);
+});
+
+test('previewBackendAdapter liefert vollständigen System- und Team-Flow für die lokale Vorschau', async () => {
+  const store = erstelleVorschauBackendStore();
+  const club = { id: 'club-lions', slug: 'lions', name: 'Lions', metadata: {}, erstelltAm: '' };
+  const team = {
+    id: 'team-seniors',
+    clubId: 'club-lions',
+    slug: 'seniors',
+    name: 'Seniors Tackle',
+    status: 'ACTIVE',
+    akzentFarbe: '#2563eb',
+    metadata: {},
+    erstelltAm: '',
+  };
+  const user = {
+    uuid: 'u-1',
+    benutzername: 'coach',
+    vollerName: 'Coach',
+    email: 'coach@lions.local',
+    istSysadmin: true,
+    preferredLocale: 'de',
+    metadata: {},
+    erstelltAm: '',
+  };
+
+  const sysFetch = store.erstelleApiFetch({ scope: 'system', club, team, user });
+  const teamFetch = store.erstelleApiFetch({ scope: 'club', club, team, user });
+
+  const quellen = await ladeKatalogQuellen(sysFetch);
+  assert.equal(quellen.length, 1);
+  assert.equal(quellen[0].templateCount, 3);
+
+  const importiert = await importiereKatalogTemplateApi(teamFetch, {
+    sourceId: 'official',
+    catalogTemplateId: 'playbook-page',
+  });
+  assert.equal(importiert.category, 'playbook');
+
+  const liste = await ladeTeamTemplatesApi(teamFetch);
+  assert.equal(liste.templates.length, 2);
+});
