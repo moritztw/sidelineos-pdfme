@@ -1,0 +1,146 @@
+{
+  "basePdf": {
+    "width": 210,
+    "height": 297,
+    "padding": [15, 15, 15, 15]
+  },
+  "pdfmeVersion": "6.2.8",
+  "schemas": [
+    [
+      {
+        "name": "clubName",
+        "type": "text",
+        "content": "SidelineOS Lions e.V.",
+        "position": { "x": 15, "y": 15 },
+        "width": 120,
+        "height": 10,
+        "fontSize": 18,
+        "fontColor": "#0f172a"
+      },
+      {
+        "name": "matchupTitle",
+        "type": "text",
+        "content": "Spieltags-Checkliste",
+        "position": { "x": 15, "y": 26 },
+        "width": 120,
+        "height": 8,
+        "fontSize": 12,
+        "fontColor": "#475569"
+      },
+      {
+        "name": "kickoffDate",
+        "type": "text",
+        "content": "Kickoff: 15:00 Uhr",
+        "position": { "x": 135, "y": 17 },
+        "width": 60,
+        "height": 8,
+        "alignment": "right",
+        "fontSize": 10,
+        "fontColor": "#334155"
+      },
+      {
+        "name": "dividerTop",
+        "type": "line",
+        "position": { "x": 15, "y": 37 },
+        "width": 180,
+        "height": 0.5,
+        "color": "#cbd5e1",
+        "readOnly": true
+      },
+      {
+        "name": "gameInfo",
+        "type": "multiVariableText",
+        "content": "{\"opponent\":\"City Hawks\",\"venue\":\"Sportpark Nord\"}",
+        "text": "Gegner: {opponent}  |  Spielort: {venue}",
+        "variables": ["opponent", "venue"],
+        "position": { "x": 15, "y": 43 },
+        "width": 180,
+        "height": 9,
+        "fontSize": 11,
+        "fontColor": "#0f172a"
+      },
+      {
+        "name": "checkPasses",
+        "type": "checkbox",
+        "content": "true",
+        "position": { "x": 15, "y": 58 },
+        "width": 6,
+        "height": 6,
+        "color": "#1e3a8a"
+      },
+      {
+        "name": "labelPasses",
+        "type": "text",
+        "content": "Spielerpässe & Spielberichtsbogen vollständig geprüft",
+        "position": { "x": 25, "y": 58 },
+        "width": 165,
+        "height": 7,
+        "fontSize": 10,
+        "fontColor": "#1e293b",
+        "readOnly": true
+      },
+      {
+        "name": "checkMedical",
+        "type": "checkbox",
+        "content": "true",
+        "position": { "x": 15, "y": 69 },
+        "width": 6,
+        "height": 6,
+        "color": "#1e3a8a"
+      },
+      {
+        "name": "labelMedical",
+        "type": "text",
+        "content": "Sanitätsdienst / Erste-Hilfe-Koffer an der Sideline einsatzbereit",
+        "position": { "x": 25, "y": 69 },
+        "width": 165,
+        "height": 7,
+        "fontSize": 10,
+        "fontColor": "#1e293b",
+        "readOnly": true
+      },
+      {
+        "name": "checkEquipment",
+        "type": "checkbox",
+        "content": "false",
+        "position": { "x": 15, "y": 80 },
+        "width": 6,
+        "height": 6,
+        "color": "#1e3a8a"
+      },
+      {
+        "name": "labelEquipment",
+        "type": "text",
+        "content": "Spielbälle, Kette, Down-Marker und Funkgeräte getestet",
+        "position": { "x": 25, "y": 80 },
+        "width": 165,
+        "height": 7,
+        "fontSize": 10,
+        "fontColor": "#1e293b",
+        "readOnly": true
+      },
+      {
+        "name": "notesBox",
+        "type": "rectangle",
+        "position": { "x": 15, "y": 95 },
+        "width": 180,
+        "height": 48,
+        "borderWidth": 0.4,
+        "borderColor": "#cbd5e1",
+        "color": "",
+        "readOnly": true,
+        "radius": 2
+      },
+      {
+        "name": "notes",
+        "type": "text",
+        "content": "Besondere Hinweise zum Spieltag...",
+        "position": { "x": 19, "y": 99 },
+        "width": 172,
+        "height": 40,
+        "fontSize": 10,
+        "fontColor": "#334155"
+      }
+    ]
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "basePdf": {
+    "width": 210,
+    "height": 297,
+    "padding": [15, 15, 15, 15]
+  },
+  "pdfmeVersion": "6.2.8",
+  "schemas": [
+    [
+      {
+        "name": "playName",
+        "type": "text",
+        "content": "Trips Right — Mesh Concept",
+        "position": { "x": 15, "y": 15 },
+        "width": 130,
+        "height": 11,
+        "fontSize": 18,
+        "fontColor": "#0f172a"
+      },
+      {
+        "name": "formationTag",
+        "type": "text",
+        "content": "Formation: Trips Right",
+        "position": { "x": 145, "y": 17 },
+        "width": 50,
+        "height": 8,
+        "alignment": "right",
+        "fontSize": 10,
+        "fontColor": "#1e3a8a"
+      },
+      {
+        "name": "dividerHeader",
+        "type": "line",
+        "position": { "x": 15, "y": 29 },
+        "width": 180,
+        "height": 0.5,
+        "color": "#cbd5e1",
+        "readOnly": true
+      },
+      {
+        "name": "diagramFrame",
+        "type": "rectangle",
+        "position": { "x": 15, "y": 35 },
+        "width": 180,
+        "height": 110,
+        "borderWidth": 0.5,
+        "borderColor": "#94a3b8",
+        "color": "#f8fafc",
+        "readOnly": true,
+        "radius": 2
+      },
+      {
+        "name": "diagramCaption",
+        "type": "text",
+        "content": "Spielzug-Skizze (Bild-Platzhalter für Playbook-Export)",
+        "position": { "x": 20, "y": 148 },
+        "width": 170,
+        "height": 7,
+        "fontSize": 9,
+        "fontColor": "#64748b"
+      },
+      {
+        "name": "coachingPoints",
+        "type": "text",
+        "content": "QB Read: 1) Shallow Cross  2) Dig  3) Checkdown RB\nProtection: Full Slide Left",
+        "position": { "x": 15, "y": 160 },
+        "width": 180,
+        "height": 55,
+        "fontSize": 10,
+        "fontColor": "#1e293b"
+      }
+    ]
+  ]
+}
