@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist build-release .bundle",
     "lint": "tsc --noEmit",
-    "test": "node scripts/build.mjs && node catalog-repo/scripts/validate-catalog.mjs && node --import tsx --test tests/plugin.test.mjs tests/catalog.test.mjs"
+    "test": "node scripts/build.mjs && node catalog-repo/scripts/validate-catalog.mjs && node --import tsx --import ./tests/register-sdk-shim.mjs --test tests/plugin.test.mjs tests/catalog.test.mjs tests/server.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -110,19 +110,35 @@ async function runBuild() {
     plugins: [nodeBuiltinBrowserStubPlugin],
   });
 
+  await build({
+    entryPoints: [path.join(ROOT_DIR, 'src/server.ts')],
+    outfile: path.join(DIST_DIR, 'server.js'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node22'],
+    sourcemap: false,
+    minify: false,
+    external: ['@sidelineos/plugin-sdk', 'pg'],
+    loader: {
+      '.sql': 'text',
+    },
+  });
+
   const cssQuelle = path.join(ROOT_DIR, 'src/styles.css');
   const cssZiel = path.join(DIST_DIR, 'client.css');
   await fs.copyFile(cssQuelle, cssZiel);
 
   const workerDateien = await kopierePdfmeWorkerAssets();
   const clientStat = await fs.stat(path.join(DIST_DIR, 'client.js'));
+  const serverStat = await fs.stat(path.join(DIST_DIR, 'server.js'));
   const cssStat = await fs.stat(cssZiel);
   const workerInfo = workerDateien
     .map((f) => `${f.name} (${(f.size / (1024 * 1024)).toFixed(2)} MiB)`)
     .join(', ');
 
   console.log(
-    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / (1024 * 1024)).toFixed(2)} MiB), dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
+    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / (1024 * 1024)).toFixed(2)} MiB), dist/server.js (${(serverStat.size / 1024).toFixed(1)} KiB), dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
   );
 }
 
