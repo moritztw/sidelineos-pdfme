@@ -1,10 +1,9 @@
-import {
-  definiereBackendPlugin,
-  type PluginBackendAnfrage,
-  type PluginBackendAntwort,
-  type PluginBackendKontext,
-  type PluginManifest,
-  type SidelineBackendPlugin,
+import type {
+  PluginBackendAnfrage,
+  PluginBackendAntwort,
+  PluginBackendKontext,
+  PluginManifest,
+  SidelineBackendPlugin,
 } from '@sidelineos/plugin-sdk';
 import sql001 from '../migrations/001_pdfme_schema.sql';
 import manifest from '../plugin.json';
@@ -397,7 +396,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
     }
   };
 
-  return definiereBackendPlugin({
+  return {
     manifest: manifest as PluginManifest,
     migrations: [
       {
@@ -406,7 +405,8 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
       },
     ],
     handleRequest,
-  });
+  };
 }
 
-export default erstellePdfmeBackendPlugin();
+export const backendPlugin: SidelineBackendPlugin = erstellePdfmeBackendPlugin();
+export default backendPlugin;

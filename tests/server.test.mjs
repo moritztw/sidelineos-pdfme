@@ -554,11 +554,12 @@ test('Team-Admin CRUD, Mandantentrennung, Archiv-ReadOnly (409) und Copy-on-Impo
   assert.equal(delRes.body.deleted, true);
 });
 
-test('dist/server.js enthält eingebettete Migration 001_pdfme_schema.sql und Core-SDK-External', async () => {
+test('dist/server.js enthält eingebettete Migration 001_pdfme_schema.sql ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
   const serverBundle = await fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8');
-  assert.match(serverBundle, /from\s*["']@sidelineos\/plugin-sdk["']/);
+  assert.doesNotMatch(serverBundle, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS catalog_sources/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS team_templates/);
+  assert.match(serverBundle, /\bbackendPlugin\b/);
   assert.equal(
     crypto.createHash('sha256').update(serverBundle).digest('hex').length,
     64
