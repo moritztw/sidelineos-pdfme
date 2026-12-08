@@ -1,18 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Plugin, Template } from '@pdfme/common';
-import { generate } from '@pdfme/generator';
-import {
-  checkbox,
-  date,
-  image,
-  line,
-  multiVariableText,
-  rectangle,
-  table,
-  text,
-} from '@pdfme/schemas';
+import type { Template } from '@pdfme/common';
 import { Designer, Viewer } from '@pdfme/ui';
 import {
+  Braces,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   Eye,
@@ -20,50 +12,21 @@ import {
   Minimize2,
   RotateCcw,
   Save,
+  Server,
   X,
 } from 'lucide-react';
+import {
+  PDFME_SCHEMA_PLUGINS,
+  baueSicherenPdfDateinamen,
+  erstelleVorschauInputs,
+  normalisiereInputDatensatz,
+} from '../shared/pdfmePlugins.ts';
 import { kloneTemplate } from '../shared/spikeTemplate.ts';
-
-/** Registrierte pdfme-6.2.8-Schema-Plugins für Designer, Viewer und PDF-Generator. */
-export const PDFME_SCHEMA_PLUGINS: Record<string, Plugin<any>> = {
-  Text: text,
-  'Variablen-Text': multiVariableText,
-  Tabelle: table,
-  Bild: image,
-  Linie: line,
-  Rechteck: rectangle,
-  Checkbox: checkbox,
-  Datum: date,
-};
+import type { RenderErgebnisDto } from './pdfmeApi.ts';
+import { base64ZuPdfBlobUrl, ladePdfUrlHerunter, renderePdfClient } from './pdfExport.ts';
 
 function zaehleFelder(template: Template): number {
   return template.schemas.reduce((sum, seite) => sum + seite.length, 0);
-}
-
-/**
- * Stellt sicher, dass @pdfme/generator und Viewer stets ein valides inputs-Array erhalten.
- * Fehlen Beispieldaten, werden Fallback-Werte direkt aus den Schema-Definitionen abgeleitet.
- */
-function erstelleVorschauInputs(
-  template: Template,
-  sampleData?: Record<string, string>[]
-): Record<string, string>[] {
-  if (Array.isArray(sampleData) && sampleData.length > 0) {
-    return sampleData;
-  }
-
-  const fallback: Record<string, string> = {};
-  for (const seite of template.schemas) {
-    for (const feld of seite) {
-      if (!feld || typeof feld !== 'object') continue;
-      if ((feld as { readOnly?: boolean }).readOnly) continue;
-      const name = (feld as { name?: string }).name;
-      if (!name) continue;
-      const content = (feld as { content?: unknown }).content;
-      fallback[name] = typeof content === 'string' ? content : '';
-    }
-  }
-  return [fallback];
 }
 
 export interface PdfmeDesignerViewProps {
@@ -75,7 +38,8 @@ export interface PdfmeDesignerViewProps {
   locale: 'de' | 'en';
   teamName: string;
   saving?: boolean;
-  onSave?: (template: Template) => Promise<void> | void;
+  onSave?: (template: Template, sampleData: Record<string, string>[]) => Promise<void> | void;
+  onServerRender?: (inputs: Record<string, string>[]) => Promise<RenderErgebnisDto>;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -89,6 +53,7 @@ export function PdfmeDesignerView({
   teamName,
   saving = false,
   onSave,
+  onServerRender,
   onDirtyChange,
 }: PdfmeDesignerViewProps) {
   const editorWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -98,13 +63,14 @@ export function PdfmeDesignerView({
 
   const basisTemplateRef = useRef<Template>(kloneTemplate(initialTemplate));
   const aktuellesTemplateRef = useRef<Template>(kloneTemplate(initialTemplate));
-  const sampleDataRef = useRef<Record<string, string>[] | undefined>(sampleData);
+  const aktiveSampleDataRef = useRef<Record<string, string>[]>(
+    erstelleVorschauInputs(initialTemplate, sampleData)
+  );
   const onSaveRef = useRef(onSave);
   const onDirtyChangeRef = useRef(onDirtyChange);
 
   onSaveRef.current = onSave;
   onDirtyChangeRef.current = onDirtyChange;
-  sampleDataRef.current = sampleData;
 
   const [fehler, setFehler] = useState<string | null>(null);
   const [statusMeldung, setStatusMeldung] = useState<string | null>(null);
@@ -112,9 +78,18 @@ export function PdfmeDesignerView({
   const [ungespeichert, setUngespeichert] = useState(false);
   const [speichertLokal, setSpeichertLokal] = useState(false);
   const [erzeugtPdf, setErzeugtPdf] = useState(false);
+  const [serverRendert, setServerRendert] = useState(false);
   const [vorschauUrl, setVorschauUrl] = useState<string | null>(null);
+  const [vorschauTitel, setVorschauTitel] = useState<string>('');
   const [designerVollbild, setDesignerVollbild] = useState(false);
   const [vorschauVollbild, setVorschauVollbild] = useState(false);
+
+  // Einklappbarer JSON-Testdaten-Editor (Phase 4)
+  const [testdatenOffen, setTestdatenOffen] = useState(false);
+  const [testdatenText, setTestdatenText] = useState(() =>
+    JSON.stringify(erstelleVorschauInputs(initialTemplate, sampleData), null, 2)
+  );
+  const [testdatenFehler, setTestdatenFehler] = useState<string | null>(null);
 
   const setzeDirty = useCallback((wert: boolean) => {
     setUngespeichert(wert);
@@ -167,14 +142,43 @@ export function PdfmeDesignerView({
     }
   }, [designerVollbild]);
 
+  const parseTestdaten = useCallback((): Record<string, string>[] | null => {
+    try {
+      const parsed = JSON.parse(testdatenText);
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        setTestdatenFehler('Testdaten müssen ein nicht-leeres JSON-Array von Objekten sein.');
+        return null;
+      }
+      const normalisiert: Record<string, string>[] = [];
+      for (const eintrag of parsed) {
+        if (!eintrag || typeof eintrag !== 'object' || Array.isArray(eintrag)) {
+          setTestdatenFehler('Jeder Eintrag im Testdaten-Array muss ein JSON-Objekt sein.');
+          return null;
+        }
+        normalisiert.push(normalisiereInputDatensatz(eintrag as Record<string, unknown>));
+      }
+      setTestdatenFehler(null);
+      aktiveSampleDataRef.current = normalisiert;
+      return normalisiert;
+    } catch (err) {
+      setTestdatenFehler(
+        `Ungültiges JSON: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return null;
+    }
+  }, [testdatenText]);
+
   const fuehreSpeichernAus = useCallback(
     async (templateZumSpeichern: Template) => {
       if (readOnly) return;
       setFehler(null);
+      const aktuelleDaten = testdatenOffen ? parseTestdaten() : aktiveSampleDataRef.current;
+      if (!aktuelleDaten) return;
+
       setSpeichertLokal(true);
       try {
         const geklont = kloneTemplate(templateZumSpeichern);
-        await onSaveRef.current?.(geklont);
+        await onSaveRef.current?.(geklont, aktuelleDaten);
         basisTemplateRef.current = geklont;
         aktuellesTemplateRef.current = geklont;
         setzeDirty(false);
@@ -186,7 +190,7 @@ export function PdfmeDesignerView({
         setSpeichertLokal(false);
       }
     },
-    [readOnly, setzeDirty]
+    [parseTestdaten, readOnly, setzeDirty, testdatenOffen]
   );
 
   // @pdfme/ui Designer oder Read-Only Viewer bei Template-Wechsel, Modus oder Sprache neu mounten
@@ -195,9 +199,14 @@ export function PdfmeDesignerView({
     if (!domContainer) return;
 
     const startTemplate = kloneTemplate(initialTemplate);
+    const startDaten = erstelleVorschauInputs(startTemplate, sampleData);
     basisTemplateRef.current = startTemplate;
     aktuellesTemplateRef.current = startTemplate;
+    aktiveSampleDataRef.current = startDaten;
+
     setFeldAnzahl(zaehleFelder(startTemplate));
+    setTestdatenText(JSON.stringify(startDaten, null, 2));
+    setTestdatenFehler(null);
     setFehler(null);
     setStatusMeldung(null);
     setzeDirty(false);
@@ -209,7 +218,7 @@ export function PdfmeDesignerView({
         const viewer = new Viewer({
           domContainer,
           template: kloneTemplate(startTemplate),
-          inputs: erstelleVorschauInputs(startTemplate, sampleDataRef.current),
+          inputs: startDaten,
           plugins: PDFME_SCHEMA_PLUGINS,
           options: { lang: locale },
         });
@@ -254,9 +263,9 @@ export function PdfmeDesignerView({
       viewerRef.current?.destroy();
       viewerRef.current = null;
     };
-    // initialTemplate bewusst nur bei templateId-Wechsel neu übernehmen, damit Parent-Updates den Designer nicht zurücksetzen
+    // initialTemplate/sampleData bewusst nur bei templateId-Wechsel neu übernehmen
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [templateId, readOnly, locale, fuehreSpeichernAus, setzeDirty]);
+  }, [templateId, readOnly, locale, setzeDirty]);
 
   const handleSpeichernKlick = () => {
     if (readOnly || !designerRef.current) return;
@@ -273,50 +282,77 @@ export function PdfmeDesignerView({
     setStatusMeldung('Auf den zuletzt gespeicherten Stand zurückgesetzt.');
   };
 
+  const handleTestdatenUebernehmen = () => {
+    const parsed = parseTestdaten();
+    if (!parsed) return;
+    setzeDirty(true);
+    if (viewerRef.current) {
+      viewerRef.current.setInputs(parsed);
+    }
+    setStatusMeldung(`Testdaten übernommen (${parsed.length} Datensatz/Datensätze).`);
+  };
+
   const handlePdfErzeugen = async (modus: 'vorschau' | 'download') => {
     setFehler(null);
+    const aktuelleDaten = testdatenOffen ? parseTestdaten() : aktiveSampleDataRef.current;
+    if (!aktuelleDaten) return;
+
     setErzeugtPdf(true);
     try {
       const quelle = designerRef.current
         ? designerRef.current.getTemplate()
         : aktuellesTemplateRef.current;
-      const geklont = kloneTemplate(quelle);
 
-      const pdfBytes = await generate({
-        template: geklont,
-        inputs: erstelleVorschauInputs(geklont, sampleDataRef.current),
-        plugins: PDFME_SCHEMA_PLUGINS,
+      const { url, byteLength } = await renderePdfClient({
+        template: quelle,
+        inputs: aktuelleDaten,
       });
 
-      const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-
       if (modus === 'download') {
-        const sichererDateiname = `${teamName}-${templateName}`
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '')
-          .slice(0, 64);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `${sichererDateiname || 'sidelineos-template'}.pdf`;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
+        ladePdfUrlHerunter(url, baueSicherenPdfDateinamen(`${teamName}-${templateName}`));
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        setStatusMeldung(`PDF erzeugt (${(blob.size / 1024).toFixed(1)} KiB).`);
+        setStatusMeldung(`Client-PDF erzeugt (${(byteLength / 1024).toFixed(1)} KiB).`);
       } else {
+        setVorschauTitel(`Client-Vorschau — ${templateName}`);
         setVorschauUrl((alt) => {
           if (alt) URL.revokeObjectURL(alt);
           return url;
         });
-        setStatusMeldung(`PDF-Vorschau bereit (${(blob.size / 1024).toFixed(1)} KiB).`);
+        setStatusMeldung(`PDF-Vorschau bereit (${(byteLength / 1024).toFixed(1)} KiB).`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setFehler(`PDF-Generierung fehlgeschlagen: ${msg}`);
     } finally {
       setErzeugtPdf(false);
+    }
+  };
+
+  const handleServerExportTest = async () => {
+    if (!onServerRender) return;
+    setFehler(null);
+    const aktuelleDaten = testdatenOffen ? parseTestdaten() : aktiveSampleDataRef.current;
+    if (!aktuelleDaten) return;
+
+    setServerRendert(true);
+    try {
+      const ergebnis = await onServerRender(aktuelleDaten);
+      const { url } = base64ZuPdfBlobUrl(ergebnis.pdfBase64);
+      setVorschauTitel(
+        `Server-Export — ${ergebnis.fileName} (${ergebnis.pageCount} Seite(n))`
+      );
+      setVorschauUrl((alt) => {
+        if (alt) URL.revokeObjectURL(alt);
+        return url;
+      });
+      setStatusMeldung(
+        `Server-PDF gerendert (${(ergebnis.byteLength / 1024).toFixed(1)} KiB, ${ergebnis.pageCount} Seite(n)).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFehler(`Server-PDF-Export fehlgeschlagen: ${msg}`);
+    } finally {
+      setServerRendert(false);
     }
   };
 
@@ -378,6 +414,21 @@ export function PdfmeDesignerView({
                 </button>
               </>
             )}
+
+            <button
+              type="button"
+              onClick={() => setTestdatenOffen((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+            >
+              <Braces className="h-4 w-4" />
+              Testdaten
+              {testdatenOffen ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+
             <button
               type="button"
               disabled={erzeugtPdf}
@@ -387,6 +438,7 @@ export function PdfmeDesignerView({
               <Eye className="h-4 w-4" />
               {erzeugtPdf ? 'Rendert…' : 'PDF-Vorschau'}
             </button>
+
             <button
               type="button"
               disabled={erzeugtPdf}
@@ -396,6 +448,20 @@ export function PdfmeDesignerView({
               <Download className="h-4 w-4" />
               PDF laden
             </button>
+
+            {onServerRender && (
+              <button
+                type="button"
+                disabled={serverRendert}
+                onClick={() => void handleServerExportTest()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Testet den serverseitigen Endpunkt POST /templates/:id/render mit den gespeicherten Layout-Daten"
+              >
+                <Server className="h-4 w-4" />
+                {serverRendert ? 'Server rendert…' : 'Server-Export'}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => void toggleDesignerVollbild()}
@@ -415,6 +481,44 @@ export function PdfmeDesignerView({
             </button>
           </div>
         </div>
+
+        {/* Einklappbarer JSON-Testdaten-Editor */}
+        {testdatenOffen && (
+          <div className="rounded-xl border border-sl-border bg-sl-surface p-4 space-y-3 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-sl-heading">
+                  Testdaten für Vorschau & Server-Export (JSON-Array)
+                </h3>
+                <p className="text-xs text-sl-muted">
+                  Wird bei „Speichern“ als Beispieldatensatz mit der Vorlage gesichert.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestdatenUebernehmen}
+                className="rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+              >
+                Testdaten prüfen & übernehmen
+              </button>
+            </div>
+            <textarea
+              rows={6}
+              value={testdatenText}
+              onChange={(e) => {
+                setTestdatenText(e.target.value);
+                setTestdatenFehler(null);
+              }}
+              spellCheck={false}
+              className="w-full rounded-lg border border-sl-border bg-sl-canvas p-3 font-mono text-xs text-sl-primary"
+            />
+            {testdatenFehler && (
+              <p role="alert" className="text-xs text-sl-danger-text">
+                {testdatenFehler}
+              </p>
+            )}
+          </div>
+        )}
 
         {fehler && (
           <div
@@ -451,7 +555,7 @@ export function PdfmeDesignerView({
           >
             <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
               <h3 className="text-sm font-semibold text-sl-heading">
-                PDF-Vorschau — {templateName}
+                {vorschauTitel || `PDF-Vorschau — ${templateName}`}
               </h3>
               <div className="flex flex-wrap items-center gap-2">
                 <a

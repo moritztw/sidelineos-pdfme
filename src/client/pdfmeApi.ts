@@ -264,6 +264,17 @@ export async function loescheTeamTemplateApi(
   );
 }
 
+export interface RenderErgebnisDto {
+  templateId: string;
+  templateName: string;
+  mimeType: 'application/pdf';
+  fileName: string;
+  byteLength: number;
+  pageCount: number;
+  pdfBase64: string;
+  generatedAt: string;
+}
+
 export async function importiereKatalogTemplateApi(
   apiFetch: ApiFetchFn,
   payload: { sourceId: string; catalogTemplateId: string; name?: string },
@@ -278,6 +289,22 @@ export async function importiereKatalogTemplateApi(
     }
   );
   return data.template;
+}
+
+export async function rendereTemplateUeberServerApi(
+  apiFetch: ApiFetchFn,
+  templateId: string,
+  payload: { inputs?: Record<string, unknown>[]; fileName?: string } = {},
+  teamId?: string
+): Promise<RenderErgebnisDto> {
+  return apiJson<RenderErgebnisDto>(
+    apiFetch,
+    mitTeamQuery(`/templates/${encodeURIComponent(templateId)}/render`, teamId),
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export function formatiereZeitpunkt(iso: string | null | undefined): string {

@@ -644,7 +644,7 @@ export function SystemCatalogPanel({ apiFetch, locale }: PluginSettingsPanelProp
               value={suchbegriff}
               onChange={(e) => setSuchbegriff(e.target.value)}
               placeholder="Vorlagen filtern…"
-              className="w-full rounded-lg border border-sl-border bg-sl-canvas py-1.5 pl-8 pr-3 text-xs text-sl-primary"
+              className="w-full rounded-lg border border-sl-border bg-sl-canvas py-1.5 pl-9 pr-3 text-xs text-sl-primary"
             />
           </div>
         </div>

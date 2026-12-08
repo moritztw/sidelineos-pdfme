@@ -26,6 +26,10 @@ import {
   listeTeamTemplates,
   loescheTeamTemplate,
 } from './server/templateRepo.ts';
+import {
+  rendereTeamTemplatePdf,
+  validiereUndNormalisiereRenderInputs,
+} from './server/pdfRenderer.ts';
 import { UnsichereUrlFehler } from './server/urlGuard.ts';
 
 const MAX_BASE_PDF_BYTES = 10 * 1024 * 1024; // 10 MiB
@@ -65,6 +69,10 @@ function hatTeamAdminZugriff(ctx: PluginBackendKontext): boolean {
     ctx.clubRolle === 'CLUB_ADMIN' ||
     Boolean(ctx.user?.istSysadmin)
   );
+}
+
+function hatTeamLeseOderRenderZugriff(ctx: PluginBackendKontext): boolean {
+  return hatTeamAdminZugriff(ctx) || ctx.effektiveTeamRolle === 'STAFF';
 }
 
 const TEAM_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -203,7 +211,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
       }
 
       // =====================================================================
-      // 2. TEAM-/CLUB-SCOPE (/admin/club/pdfme-templates — TEAM_ADMIN / CLUB_ADMIN)
+      // 2. TEAM-/CLUB-SCOPE (/admin/club/pdfme-templates & Cross-Plugin Render)
       // =====================================================================
       if (!ctx.club) {
         return {
@@ -215,18 +223,27 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         };
       }
 
-      if (!hatTeamAdminZugriff(ctx)) {
+      if (!hatTeamLeseOderRenderZugriff(ctx)) {
         return {
           status: 403,
           body: {
-            fehler: 'Nur Team- oder Vereinsadministratoren dürfen PDF-Templates verwalten.',
-            code: 'TEAM_ADMIN_REQUIRED',
+            fehler: 'Nur Team-Admins, Staff oder Vereinsadministratoren dürfen auf PDF-Templates zugreifen.',
+            code: 'TEAM_ACCESS_REQUIRED',
           },
         };
       }
 
-      // Katalog-Templates sind vereins-/systemweit lesbar (benötigen keine teamId)
+      // Katalog-Templates sind für Team-/Vereins-Admins lesbar (benötigen keine teamId)
       if (method === 'GET' && pfad === '/catalog-templates') {
+        if (!hatTeamAdminZugriff(ctx)) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Nur Team- oder Vereinsadministratoren dürfen Katalog-Vorlagen durchsuchen.',
+              code: 'TEAM_ADMIN_REQUIRED',
+            },
+          };
+        }
         const ergebnis = await holeKatalogTemplatesMitTtl(ctx.db, deps);
         return { status: 200, body: ergebnis };
       }
@@ -242,12 +259,72 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         };
       }
 
-      // Team-Templates auflisten
+      // Phase 4: Wiederverwendbarer serverseitiger PDF-Render-Endpunkt (auch für STAFF & archivierte Teams)
+      const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
+      if (method === 'POST' && renderMatch) {
+        const templateId = decodeURIComponent(renderMatch[1]);
+        const vorhanden = await holeTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId, deps);
+        if (!vorhanden) {
+          return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
+        }
+
+        const inputs = validiereUndNormalisiereRenderInputs(
+          body.inputs,
+          vorhanden.templateJson,
+          vorhanden.sampleData
+        );
+        const fileNameHint =
+          typeof body.fileName === 'string' && body.fileName.trim()
+            ? body.fileName.trim()
+            : `${ctx.team?.slug ?? aktiveTeamId}-${vorhanden.name}`;
+        const gerendert = await rendereTeamTemplatePdf({
+          template: vorhanden.templateJson,
+          inputs,
+          fileNameHint,
+          now: deps.now,
+        });
+
+        return {
+          status: 200,
+          body: {
+            templateId: vorhanden.id,
+            templateName: vorhanden.name,
+            ...gerendert,
+          },
+        };
+      }
+
+      // Team-Templates auflisten (TEAM_ADMIN, CLUB_ADMIN, STAFF)
       if (method === 'GET' && (pfad === '/' || pfad === '/templates')) {
         const templates = await listeTeamTemplates(ctx.db, ctx.club.id, aktiveTeamId, deps);
         return {
           status: 200,
-          body: { templates, isReadOnly: istArchiviertReadOnly(ctx) },
+          body: { templates, isReadOnly: istArchiviertReadOnly(ctx) || !hatTeamAdminZugriff(ctx) },
+        };
+      }
+
+      // Einzelnes Team-Template lesen (TEAM_ADMIN, CLUB_ADMIN, STAFF)
+      const getSingleMatch = method === 'GET' ? pfad.match(/^\/templates\/([^/]+)$/) : null;
+      if (getSingleMatch) {
+        const templateId = decodeURIComponent(getSingleMatch[1]);
+        const template = await holeTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId, deps);
+        if (!template) {
+          return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
+        }
+        return {
+          status: 200,
+          body: { template, isReadOnly: istArchiviertReadOnly(ctx) || !hatTeamAdminZugriff(ctx) },
+        };
+      }
+
+      // Ab hier Schreib-/Verwaltungs-Endpunkte: strikt TEAM_ADMIN / CLUB_ADMIN / Sysadmin
+      if (!hatTeamAdminZugriff(ctx)) {
+        return {
+          status: 403,
+          body: {
+            fehler: 'Nur Team- oder Vereinsadministratoren dürfen PDF-Templates verwalten.',
+            code: 'TEAM_ADMIN_REQUIRED',
+          },
         };
       }
 
@@ -376,18 +453,10 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         return { status: 200, body: { ...signed, objectPath } };
       }
 
-      // Einzelnes Team-Template lesen / aktualisieren / löschen
+      // Einzelnes Team-Template aktualisieren / löschen (GET wird oben bereits für STAFF & TEAM_ADMIN behandelt)
       const tplMatch = pfad.match(/^\/templates\/([^/]+)$/);
       if (tplMatch) {
         const templateId = decodeURIComponent(tplMatch[1]);
-
-        if (method === 'GET') {
-          const template = await holeTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId, deps);
-          if (!template) {
-            return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
-          }
-          return { status: 200, body: { template, isReadOnly: istArchiviertReadOnly(ctx) } };
-        }
 
         if (method === 'PUT' || method === 'PATCH') {
           const sperre = pruefeTeamSchreibzugriff(ctx);

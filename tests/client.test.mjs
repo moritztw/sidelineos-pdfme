@@ -15,6 +15,7 @@ import {
   ladeTeamTemplatesApi,
   loescheKatalogQuelleApi,
   loescheTeamTemplateApi,
+  rendereTemplateUeberServerApi,
   synchronisiereAlleQuellenApi,
   synchronisiereQuelleApi,
 } from '../src/client/pdfmeApi.ts';
@@ -395,6 +396,16 @@ test('pdfmeApi Client-Methoden kommunizieren vertragstreu mit dem echten Phase-2
     (err) => err instanceof PdfmeApiFehler && err.status === 409
   );
 
+  const renderRes = await rendereTemplateUeberServerApi(
+    clubPanelFetch,
+    importiert.id,
+    { inputs: [{ team_name: 'Lions Seniors' }], fileName: 'kader-2026' },
+    'team-1'
+  );
+  assert.equal(renderRes.mimeType, 'application/pdf');
+  assert.equal(renderRes.fileName, 'kader-2026.pdf');
+  assert.equal(Buffer.from(renderRes.pdfBase64, 'base64').subarray(0, 5).toString('ascii'), '%PDF-');
+
   await loescheTeamTemplateApi(clubPanelFetch, eigen.id, 'team-1');
   const nachLoeschen = await ladeTeamTemplatesApi(clubPanelFetch, 'team-1');
   assert.equal(nachLoeschen.templates.length, 1);
@@ -439,4 +450,14 @@ test('previewBackendAdapter liefert vollständigen System- und Team-Flow für di
 
   const liste = await ladeTeamTemplatesApi(teamFetch);
   assert.equal(liste.templates.length, 2);
+
+  const previewRender = await rendereTemplateUeberServerApi(teamFetch, importiert.id, {
+    fileName: 'playbook-vorschau',
+  });
+  assert.equal(previewRender.mimeType, 'application/pdf');
+  assert.equal(previewRender.fileName, 'playbook-vorschau.pdf');
+  assert.equal(
+    Buffer.from(previewRender.pdfBase64, 'base64').subarray(0, 5).toString('ascii'),
+    '%PDF-'
+  );
 });

@@ -1,3 +1,5 @@
+import { compile } from '@tailwindcss/node';
+import { Scanner } from '@tailwindcss/oxide';
 import { build } from 'esbuild';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -30,6 +32,38 @@ async function bereinigeAltChunks() {
   } catch {
     // dist existiert noch nicht
   }
+}
+
+/**
+ * Kompiliert alle im Plugin genutzten Tailwind-v4-Utilities gescopt unter `.sideline-pdfme-root`
+ * nach `dist/client.css` (analog zu SidelineOS-plugin-store), damit SidelineOS-Core das Layout
+ * unabhängig von Core-eigenen CSS-Klassen und Themes exakt darstellt.
+ */
+async function buildClientCss() {
+  const stylesPath = path.join(ROOT_DIR, 'src/styles.css');
+  const cssSource = await fs.readFile(stylesPath, 'utf8');
+  const scanner = new Scanner({
+    sources: [
+      { base: path.join(ROOT_DIR, 'src'), pattern: '**/*.{ts,tsx}', negated: false },
+    ],
+  });
+  const candidates = scanner.scan();
+  const compiler = await compile(cssSource, {
+    base: ROOT_DIR,
+    onDependency() {},
+  });
+
+  let output = compiler.build(candidates);
+  output = output
+    .replaceAll(':root, :host {', '.sideline-pdfme-root {')
+    .replaceAll(
+      '*, ::before, ::after, ::backdrop {',
+      '.sideline-pdfme-root *, .sideline-pdfme-root ::before, .sideline-pdfme-root ::after, .sideline-pdfme-root ::backdrop {'
+    );
+
+  const cssZiel = path.join(DIST_DIR, 'client.css');
+  await fs.writeFile(cssZiel, output, 'utf8');
+  return Buffer.byteLength(output, 'utf8');
 }
 
 /**
@@ -91,7 +125,6 @@ async function runBuild() {
    * Einzelnes, autarkes dist/client.js (kein splitting):
    * SidelineOS-dev-git-tools (tarPacker.ts) paketiert ausschließlich
    * plugin.json, dist/client.js, dist/client.css, dist/server.js und migrations/*.sql.
-   * Relative Chunk-Imports in dist/client.js würden dort mit HTTP 404 fehlschlagen.
    */
   await build({
     entryPoints: [path.join(ROOT_DIR, 'src/client.tsx')],
@@ -118,27 +151,26 @@ async function runBuild() {
     platform: 'node',
     target: ['node22'],
     sourcemap: false,
-    minify: false,
+    minify: true,
     external: ['@sidelineos/plugin-sdk', 'pg'],
     loader: {
       '.sql': 'text',
     },
+    banner: {
+      js: "import { createRequire as __slPdfmeCreateRequire } from 'node:module'; const require = __slPdfmeCreateRequire(import.meta.url);",
+    },
   });
 
-  const cssQuelle = path.join(ROOT_DIR, 'src/styles.css');
-  const cssZiel = path.join(DIST_DIR, 'client.css');
-  await fs.copyFile(cssQuelle, cssZiel);
-
+  const cssBytes = await buildClientCss();
   const workerDateien = await kopierePdfmeWorkerAssets();
   const clientStat = await fs.stat(path.join(DIST_DIR, 'client.js'));
   const serverStat = await fs.stat(path.join(DIST_DIR, 'server.js'));
-  const cssStat = await fs.stat(cssZiel);
   const workerInfo = workerDateien
     .map((f) => `${f.name} (${(f.size / (1024 * 1024)).toFixed(2)} MiB)`)
     .join(', ');
 
   console.log(
-    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / (1024 * 1024)).toFixed(2)} MiB), dist/server.js (${(serverStat.size / 1024).toFixed(1)} KiB), dist/client.css (${cssStat.size} Bytes), Worker: ${workerInfo}`
+    `Plugin-Build abgeschlossen: dist/client.js (${(clientStat.size / (1024 * 1024)).toFixed(2)} MiB), dist/server.js (${(serverStat.size / 1024).toFixed(1)} KiB), dist/client.css (${(cssBytes / 1024).toFixed(1)} KiB), Worker: ${workerInfo}`
   );
 }
 

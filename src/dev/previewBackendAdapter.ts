@@ -1,4 +1,5 @@
 import type { Template } from '@pdfme/common';
+import { generate } from '@pdfme/generator';
 import type { ClubKontext, TeamKontext, BenutzerKonto } from '@sidelineos/plugin-sdk';
 import starterCatalog from '../../catalog-repo/catalog.json';
 import rosterTemplate from '../../catalog-repo/templates/roster-default/template.json';
@@ -13,6 +14,12 @@ import {
   type KatalogDokument,
   type KatalogKategorie,
 } from '../shared/catalogContract.ts';
+import {
+  PDFME_SCHEMA_PLUGINS,
+  baueSicherenPdfDateinamen,
+  erstelleVorschauInputs,
+  normalisiereInputDatensatz,
+} from '../shared/pdfmePlugins.ts';
 import type {
   ApiFetchFn,
   KatalogQuelleDto,
@@ -50,6 +57,18 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+function uint8ArrayZuBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binaer = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binaer += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binaer);
 }
 
 function pruefeHttpsUrlBrowser(raw: string): string {
@@ -421,6 +440,50 @@ export function erstelleVorschauBackendStore() {
           };
           teamTemplates.unshift(neu);
           return jsonResponse({ template: structuredClone(neu) }, 201);
+        }
+
+        const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
+        if (method === 'POST' && renderMatch) {
+          const id = decodeURIComponent(renderMatch[1]);
+          const tpl = teamTemplates.find(
+            (t) => t.clubId === kontext.club.id && t.teamId === aktiveTeamId && t.id === id
+          );
+          if (!tpl) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
+
+          try {
+            const rawInputs = Array.isArray(body.inputs) ? body.inputs : null;
+            if (rawInputs && rawInputs.length > 50) {
+              return jsonResponse(
+                { fehler: 'Maximal 50 Datensätze pro Render-Vorgang zulässig.', code: 'TOO_MANY_INPUTS' },
+                400
+              );
+            }
+            const inputs =
+              rawInputs && rawInputs.length > 0
+                ? rawInputs.map((e) => normalisiereInputDatensatz(e))
+                : erstelleVorschauInputs(tpl.templateJson, tpl.sampleData);
+
+            const pdfBytes = await generate({
+              template: tpl.templateJson,
+              inputs,
+              plugins: PDFME_SCHEMA_PLUGINS,
+            });
+            const fileName = baueSicherenPdfDateinamen(
+              typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName : tpl.name
+            );
+            return jsonResponse({
+              fileName,
+              mimeType: 'application/pdf',
+              byteLength: pdfBytes.byteLength,
+              pageCount: inputs.length,
+              pdfBase64: uint8ArrayZuBase64(pdfBytes),
+            });
+          } catch (err) {
+            return jsonResponse(
+              { fehler: err instanceof Error ? err.message : 'PDF-Rendering fehlgeschlagen.' },
+              400
+            );
+          }
         }
 
         const tplMatch = pfad.match(/^\/templates\/([^/]+)$/);

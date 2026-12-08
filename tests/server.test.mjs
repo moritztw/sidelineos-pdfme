@@ -578,6 +578,130 @@ test('Team-Admin CRUD, Mandantentrennung, Archiv-ReadOnly (409) und Copy-on-Impo
   assert.equal(delRes.body.deleted, true);
 });
 
+test('Phase 4: POST /templates/:id/render rendert echtes PDF, erlaubt STAFF & Archiv und erzwingt Limits/Isolation', async () => {
+  const db = erstelleMockDb();
+  const plugin = erstellePdfmeBackendPlugin({ dnsLookup: PUBLIC_DNS });
+
+  const erstellt = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates',
+      scope: 'team',
+      params: {},
+      query: {},
+      body: {
+        name: 'Playbook Export Vorlage',
+        description: 'Testvorlage für Server-Rendering',
+        category: 'playbook',
+        domain: 'playbook',
+        templateJson: {
+          basePdf: { width: 210, height: 297, padding: [15, 15, 15, 15] },
+          schemas: [
+            [
+              {
+                name: 'spielzug',
+                type: 'text',
+                position: { x: 20, y: 20 },
+                width: 120,
+                height: 12,
+              },
+            ],
+          ],
+        },
+        sampleData: [{ spielzug: 'Trips Right Mesh' }],
+      },
+    },
+    erstelleKontext(db)
+  );
+  assert.equal(erstellt.status, 201);
+  const tplId = erstellt.body.template.id;
+
+  // 1. STAFF darf Templates lesen und rendern (für Playbook-/Attendance-Export), aber nicht ändern/löschen
+  const staffCtx = erstelleKontext(db, {
+    user: { ...erstelleKontext(db).user, istSysadmin: false },
+    clubRolle: 'CLUB_MEMBER',
+    effektiveTeamRolle: 'STAFF',
+  });
+  const staffList = await plugin.handleRequest(
+    { method: 'GET', path: '/templates', scope: 'team', params: {}, query: {}, body: {} },
+    staffCtx
+  );
+  assert.equal(staffList.status, 200);
+  assert.equal(staffList.body.isReadOnly, true);
+
+  const staffRender = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: `/templates/${tplId}/render`,
+      scope: 'team',
+      params: {},
+      query: {},
+      body: { inputs: [{ spielzug: 'Y-Cross' }], fileName: 'Mein Playbook 2026!' },
+    },
+    staffCtx
+  );
+  assert.equal(staffRender.status, 200);
+  assert.equal(staffRender.body.mimeType, 'application/pdf');
+  assert.equal(staffRender.body.pageCount, 1);
+  assert.match(staffRender.body.fileName, /^mein-playbook-2026\.pdf$/);
+  const pdfBuf = Buffer.from(staffRender.body.pdfBase64, 'base64');
+  assert.equal(pdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
+  assert.equal(pdfBuf.byteLength, staffRender.body.byteLength);
+
+  const staffWrite = await plugin.handleRequest(
+    { method: 'DELETE', path: `/templates/${tplId}`, scope: 'team', params: {}, query: {}, body: {} },
+    staffCtx
+  );
+  assert.equal(staffWrite.status, 403);
+
+  // 2. Reguläres Team-Mitglied (MEMBER) erhält 403 beim Rendern
+  const memberRender = await plugin.handleRequest(
+    { method: 'POST', path: `/templates/${tplId}/render`, scope: 'team', params: {}, query: {}, body: {} },
+    erstelleKontext(db, {
+      user: { ...erstelleKontext(db).user, istSysadmin: false },
+      clubRolle: 'CLUB_MEMBER',
+      effektiveTeamRolle: 'MEMBER',
+    })
+  );
+  assert.equal(memberRender.status, 403);
+
+  // 3. Archiviertes Team darf weiter PDFs exportieren (reine Lese-Operation)
+  const archivRender = await plugin.handleRequest(
+    { method: 'POST', path: `/templates/${tplId}/render`, scope: 'team', params: {}, query: {}, body: {} },
+    erstelleKontext(db, {
+      isReadOnly: true,
+      team: { ...erstelleKontext(db).team, status: 'ARCHIVED' },
+    })
+  );
+  assert.equal(archivRender.status, 200);
+  assert.equal(Buffer.from(archivRender.body.pdfBase64, 'base64').subarray(0, 5).toString('ascii'), '%PDF-');
+
+  // 4. Limit-Schutz: > 50 Datensätze -> 400
+  const zuViele = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: `/templates/${tplId}/render`,
+      scope: 'team',
+      params: {},
+      query: {},
+      body: { inputs: Array.from({ length: 51 }, (_, i) => ({ spielzug: `Play ${i}` })) },
+    },
+    erstelleKontext(db)
+  );
+  assert.equal(zuViele.status, 400);
+
+  // 5. Mandantenisolation: Fremder Verein erhält 404
+  const fremdRender = await plugin.handleRequest(
+    { method: 'POST', path: `/templates/${tplId}/render`, scope: 'club', params: {}, query: { teamId: 'team-a' }, body: {} },
+    erstelleKontext(db, {
+      team: null,
+      club: { ...erstelleKontext(db).club, id: 'club-anderer', name: 'Fremd' },
+      clubRolle: 'CLUB_ADMIN',
+    })
+  );
+  assert.equal(fremdRender.status, 404);
+});
+
 test('dist/server.js enthält eingebettete Migration 001_pdfme_schema.sql ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
   const serverBundle = await fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8');
   assert.doesNotMatch(serverBundle, /from\s*["']@sidelineos\/plugin-sdk["']/);

@@ -31,6 +31,7 @@ import {
   ladeKatalogTemplatesApi,
   ladeTeamTemplatesApi,
   loescheTeamTemplateApi,
+  rendereTemplateUeberServerApi,
   type KatalogTemplateDto,
   type TeamTemplateDto,
 } from './pdfmeApi.ts';
@@ -215,7 +216,7 @@ export function TeamTemplatesPanel({
   };
 
   const handleTemplateSpeichern = useCallback(
-    async (templateJson: Template) => {
+    async (templateJson: Template, sampleData: Record<string, string>[]) => {
       if (!aktivesTemplate || isReadOnly || !teamId) return;
       setSpeichertEditor(true);
       setFehler(null);
@@ -229,6 +230,7 @@ export function TeamTemplatesPanel({
             description: editorBeschreibung.trim(),
             category: editorKategorie,
             templateJson,
+            sampleData,
           },
           teamId
         );
@@ -242,6 +244,21 @@ export function TeamTemplatesPanel({
       }
     },
     [aktivesTemplate, apiFetch, editorBeschreibung, editorKategorie, editorName, isReadOnly, teamId]
+  );
+
+  const handleServerRender = useCallback(
+    async (inputs: Record<string, string>[]) => {
+      if (!aktivesTemplate || !teamId) {
+        throw new Error('Kein aktives Template ausgewählt.');
+      }
+      return rendereTemplateUeberServerApi(
+        apiFetch,
+        aktivesTemplate.id,
+        { inputs },
+        teamId
+      );
+    },
+    [aktivesTemplate, apiFetch, teamId]
   );
 
   const handleDuplizieren = async (quelle: TeamTemplateDto) => {
@@ -479,6 +496,7 @@ export function TeamTemplatesPanel({
           teamName={team.name}
           saving={speichertEditor}
           onSave={handleTemplateSpeichern}
+          onServerRender={handleServerRender}
           onDirtyChange={setEditorDirty}
         />
       </section>
@@ -552,7 +570,7 @@ export function TeamTemplatesPanel({
               value={suchbegriff}
               onChange={(e) => setSuchbegriff(e.target.value)}
               placeholder="Suchen…"
-              className="w-full rounded-lg border border-sl-border bg-sl-surface py-1.5 pl-8 pr-3 text-xs text-sl-primary"
+              className="w-full rounded-lg border border-sl-border bg-sl-surface py-1.5 pl-9 pr-3 text-xs text-sl-primary"
             />
           </div>
 

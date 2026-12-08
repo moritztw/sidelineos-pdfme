@@ -115,6 +115,19 @@ test('dist/client.js ist ein autarkes Einzel-Bundle ohne relative Chunk-Imports 
   assert.ok(worker, 'ClawPDF-Worker fehlt in dist/assets/');
 });
 
+test('dist/client.css enthält kompiliertes, auf .sideline-pdfme-root gescoptes Tailwind-CSS ohne globale Leaks', async () => {
+  const css = await fs.readFile(path.join(ROOT_DIR, 'dist/client.css'), 'utf8');
+  assert.ok(css.length > 5000, `dist/client.css zu klein (${css.length} Bytes) – Tailwind-Utilities fehlen`);
+  assert.match(css, /\.sideline-pdfme-root/);
+  assert.match(css, /rounded-lg/);
+  assert.match(css, /pl-9/);
+  assert.match(css, /lg\\:flex-row/);
+  assert.match(css, /top-1\\\/2/);
+  // Kritisch: keine ungescopten :root- oder *-Resets, die SidelineOS-Core überschreiben
+  assert.doesNotMatch(css, /(?:^|\n):root,\s*:host\s*\{/);
+  assert.doesNotMatch(css, /(?:^|\n)\*,\s*::before,\s*::after/);
+});
+
 test('Release-Packaging erzeugt valides USTAR .tar.gz unter dem 50-MiB-Core-Limit', async () => {
   const { erzeugeTarGzBuffer } = await import(path.join(ROOT_DIR, 'scripts/pack.mjs'));
   const manifestBuf = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'));
