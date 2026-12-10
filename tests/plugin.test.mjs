@@ -80,6 +80,7 @@ test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: app, Multi-Scope user/
     assert.ok(GUELTIGE_PERMISSIONS.has(perm), `Unbekannte SDK-v2-Permission: ${perm}`);
   }
   assert.ok(manifest.permissions.includes('storage:user-rw'));
+  assert.ok(manifest.permissions.includes('storage:club-rw'));
   assert.ok(manifest.permissions.includes('storage:team-rw'));
   assert.ok(manifest.permissions.includes('ui:club-panel'));
   assert.ok(manifest.permissions.includes('ui:system-panel'));
@@ -207,14 +208,14 @@ test('@pdfme/generator erzeugt ein gültiges PDF-Dokument (%PDF-) unter Node.js'
   assert.ok(bytes.length > 500);
 });
 
-test('plugin.json und package.json sind auf derselben Release-Version (0.3.0) und check:release ist im Workflow verankert', async () => {
+test('plugin.json und package.json sind auf derselben Release-Version (0.4.0) und check:release ist im Workflow verankert', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
   const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8'));
   const workflow = await fs.readFile(
     path.join(ROOT_DIR, '.github/workflows/release.yml'),
     'utf8'
   );
-  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.version, '0.4.0');
   assert.equal(pkg.version, manifest.version);
   assert.ok(pkg.scripts?.['check:release'], 'Script check:release fehlt in package.json');
   assert.match(workflow, /npm ci --legacy-peer-deps/);

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   GUELTIGE_KATALOG_KATEGORIEN,
+  bereinigeTargetModules,
   type KatalogKategorie,
 } from '../shared/catalogContract.ts';
 import {
@@ -81,14 +82,17 @@ function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
   };
 }
 
+const MODUL_VORSCHLAEGE = ['playbook', 'attendance', 'roster', 'gameday', 'video'] as const;
+
 export interface TeamTemplatesPanelProps extends PluginSettingsPanelProps {
-  /** 'user' für persönlichen Bereich (user:<id>), 'team' (Default) für Team-/Club-Scope. */
-  scopeMode?: 'user' | 'team';
+  /** 'user' für persönlichen Bereich, 'club' für Vereins-Ebene, 'team' (Default) für Team-Ebene. */
+  scopeMode?: 'user' | 'club' | 'team';
   /** Optionaler Direktwechsel in den Ausfüll-/Export-Modus (aus HauptAnsicht). */
   onOpenFillMode?: (tpl: TeamTemplateDto) => void;
 }
 
 export function TeamTemplatesPanel({
+  club,
   team,
   user,
   locale,
@@ -97,6 +101,7 @@ export function TeamTemplatesPanel({
   onOpenFillMode,
 }: TeamTemplatesPanelProps) {
   const istUserScope = scopeMode === 'user';
+  const istClubScope = scopeMode === 'club';
   const [ansicht, setAnsicht] = useState<'team' | 'katalog'>('team');
   const [templates, setTemplates] = useState<TeamTemplateDto[]>([]);
   const [katalogTemplates, setKatalogTemplates] = useState<KatalogTemplateDto[]>([]);
@@ -118,6 +123,7 @@ export function TeamTemplatesPanel({
   const [neuBeschreibung, setNeuBeschreibung] = useState('');
   const [neuKategorie, setNeuKategorie] = useState<KatalogKategorie>('general');
   const [neuBasis, setNeuBasis] = useState<BasisVorlageTyp>('starter');
+  const [neuTargetModulesText, setNeuTargetModulesText] = useState('');
   const [erstelltGerade, setErstelltGerade] = useState(false);
 
   // Aktiver Editor
@@ -126,6 +132,7 @@ export function TeamTemplatesPanel({
   const [editorBeschreibung, setEditorBeschreibung] = useState('');
   const [editorKategorie, setEditorKategorie] = useState<KatalogKategorie>('general');
   const [editorPublished, setEditorPublished] = useState(false);
+  const [editorTargetModulesText, setEditorTargetModulesText] = useState('');
   const [editorDirty, setEditorDirty] = useState(false);
   const [speichertEditor, setSpeichertEditor] = useState(false);
 
@@ -133,10 +140,23 @@ export function TeamTemplatesPanel({
   const [aktionId, setAktionId] = useState<string | null>(null);
   const [loeschBestaetigungId, setLoeschBestaetigungId] = useState<string | null>(null);
 
-  const isReadOnly = istUserScope ? false : Boolean(team?.status === 'ARCHIVED' || backendReadOnly);
-  const teamId = istUserScope ? undefined : team?.id;
-  const kontextBereit = istUserScope ? Boolean(user?.uuid) : Boolean(team?.id);
-  const kontextLabel = istUserScope ? 'Persönlicher Bereich' : team?.name ?? 'Team';
+  const isReadOnly = istUserScope
+    ? false
+    : istClubScope
+      ? Boolean(backendReadOnly)
+      : Boolean(team?.status === 'ARCHIVED' || backendReadOnly);
+  const teamId = scopeMode === 'team' ? team?.id : undefined;
+  const kontextBereit = istUserScope
+    ? Boolean(user?.uuid)
+    : istClubScope
+      ? Boolean(club?.id)
+      : Boolean(team?.id);
+  const kontextLabel = istUserScope
+    ? 'Persönlicher Bereich'
+    : istClubScope
+      ? club?.name ?? 'Verein'
+      : team?.name ?? 'Team';
+  const scopeZielWort = istClubScope ? 'Verein' : 'Team';
 
   const ladeTeamTemplates = useCallback(async () => {
     if (!kontextBereit) {
@@ -173,7 +193,11 @@ export function TeamTemplatesPanel({
   }, [apiFetch, kontextBereit]);
 
   // Bei Scope-/Team-Wechsel Editor schließen und Liste neu laden
-  const scopeKey = istUserScope ? `user:${user?.uuid ?? ''}` : `team:${team?.id ?? ''}`;
+  const scopeKey = istUserScope
+    ? `user:${user?.uuid ?? ''}`
+    : istClubScope
+      ? `club:${club?.id ?? ''}`
+      : `team:${team?.id ?? ''}`;
   useEffect(() => {
     setAktivesTemplate(null);
     setLoeschBestaetigungId(null);
@@ -194,10 +218,21 @@ export function TeamTemplatesPanel({
     setEditorBeschreibung(tpl.description);
     setEditorKategorie(tpl.category);
     setEditorPublished(tpl.published);
+    setEditorTargetModulesText(tpl.targetModules.join(', '));
     setEditorDirty(false);
     setFehler(null);
     setHinweis(null);
   }, []);
+
+  const toggleModulInText = (aktuell: string, modulId: string): string => {
+    const teile = aktuell
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const existiert = teile.includes(modulId);
+    const neu = existiert ? teile.filter((t) => t !== modulId) : [...teile, modulId];
+    return neu.join(', ');
+  };
 
   const handleTemplateErstellen = async (event: FormEvent) => {
     event.preventDefault();
@@ -207,6 +242,7 @@ export function TeamTemplatesPanel({
     setHinweis(null);
     try {
       const name = neuName.trim();
+      const targetModules = bereinigeTargetModules(neuTargetModulesText);
       const { templateJson, sampleData } = erstelleBasisTemplate(neuBasis, name);
       const erstellt = await erstelleTeamTemplateApi(
         apiFetch,
@@ -217,6 +253,7 @@ export function TeamTemplatesPanel({
           domain: 'core',
           templateJson,
           sampleData,
+          targetModules,
         },
         teamId
       );
@@ -225,6 +262,7 @@ export function TeamTemplatesPanel({
       setNeuBeschreibung('');
       setNeuKategorie('general');
       setNeuBasis('starter');
+      setNeuTargetModulesText('');
       setNeuOffen(false);
       oeffneEditor(erstellt);
     } catch (err) {
@@ -241,6 +279,7 @@ export function TeamTemplatesPanel({
       setFehler(null);
       try {
         const bereinigterName = editorName.trim() || aktivesTemplate.name;
+        const targetModules = bereinigeTargetModules(editorTargetModulesText);
         const aktualisiert = await aktualisiereTeamTemplateApi(
           apiFetch,
           aktivesTemplate.id,
@@ -250,6 +289,7 @@ export function TeamTemplatesPanel({
             category: editorKategorie,
             templateJson,
             sampleData,
+            targetModules,
             ...(istUserScope ? {} : { published: editorPublished }),
           },
           teamId
@@ -259,7 +299,11 @@ export function TeamTemplatesPanel({
         setEditorBeschreibung(aktualisiert.description);
         setEditorKategorie(aktualisiert.category);
         setEditorPublished(aktualisiert.published);
+        setEditorTargetModulesText(aktualisiert.targetModules.join(', '));
         setTemplates((prev) => prev.map((t) => (t.id === aktualisiert.id ? aktualisiert : t)));
+      } catch (err) {
+        setFehler(err instanceof Error ? err.message : 'Vorlage konnte nicht gespeichert werden.');
+        throw err;
       } finally {
         setSpeichertEditor(false);
       }
@@ -271,6 +315,7 @@ export function TeamTemplatesPanel({
       editorKategorie,
       editorName,
       editorPublished,
+      editorTargetModulesText,
       isReadOnly,
       istUserScope,
       kontextBereit,
@@ -309,7 +354,7 @@ export function TeamTemplatesPanel({
       setTemplates((prev) => prev.map((t) => (t.id === aktualisiert.id ? aktualisiert : t)));
       setHinweis(
         neuStatus
-          ? `Vorlage „${aktualisiert.name}“ für alle Team-Mitglieder freigegeben.`
+          ? `Vorlage „${aktualisiert.name}“ für alle ${istClubScope ? 'Vereins' : 'Team'}-Mitglieder freigegeben.`
           : `Freigabe für „${aktualisiert.name}“ zurückgezogen (nur noch für Admins sichtbar).`
       );
     } catch (err) {
@@ -334,6 +379,7 @@ export function TeamTemplatesPanel({
           domain: quelle.domain,
           templateJson: kloneTemplate(quelle.templateJson),
           sampleData: quelle.sampleData,
+          targetModules: quelle.targetModules,
         },
         teamId
       );
@@ -393,7 +439,7 @@ export function TeamTemplatesPanel({
       setHinweis(
         istUserScope
           ? `Vorlage „${importiert.name}“ in deinen persönlichen Bereich importiert.`
-          : `Vorlage „${importiert.name}“ als Entwurf importiert — über „Für Team freigegeben“ aktivierbar.`
+          : `Vorlage „${importiert.name}“ als Entwurf importiert — über „Für ${scopeZielWort} freigegeben“ aktivierbar.`
       );
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Katalog-Import fehlgeschlagen.');
@@ -410,6 +456,7 @@ export function TeamTemplatesPanel({
       return (
         t.name.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
+        t.targetModules.some((m) => m.toLowerCase().includes(q)) ||
         KATEGORIE_LABELS[t.category].toLowerCase().includes(q)
       );
     });
@@ -445,10 +492,16 @@ export function TeamTemplatesPanel({
   // Editor-Ansicht (aktives Template im @pdfme/ui Designer / Viewer)
   // =========================================================================
   if (aktivesTemplate) {
+    const editorModulesNormalisiert = editorTargetModulesText
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+      .join(',');
     const metaGeaendert =
       editorName.trim() !== aktivesTemplate.name ||
       editorBeschreibung.trim() !== aktivesTemplate.description ||
       editorKategorie !== aktivesTemplate.category ||
+      editorModulesNormalisiert !== aktivesTemplate.targetModules.join(',') ||
       (!istUserScope && editorPublished !== aktivesTemplate.published);
 
     return (
@@ -475,7 +528,7 @@ export function TeamTemplatesPanel({
                   <>
                     <span aria-hidden="true">·</span>
                     <span className={editorPublished ? 'text-sl-success-text' : 'text-sl-warning-text'}>
-                      {editorPublished ? 'Für Team freigegeben' : 'Entwurf (nur Admins)'}
+                      {editorPublished ? `Für ${scopeZielWort} freigegeben` : 'Entwurf (nur Admins)'}
                     </span>
                   </>
                 )}
@@ -545,7 +598,11 @@ export function TeamTemplatesPanel({
                 maxLength={500}
                 value={editorBeschreibung}
                 onChange={(e) => setEditorBeschreibung(e.target.value)}
-                placeholder={istUserScope ? 'Persönliche Notiz…' : 'Verwendungszweck im Team…'}
+                placeholder={
+                  istUserScope
+                    ? 'Persönliche Notiz…'
+                    : `Verwendungszweck im ${scopeZielWort}…`
+                }
                 className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm text-sl-primary"
               />
             </div>
@@ -558,10 +615,50 @@ export function TeamTemplatesPanel({
                     onChange={(e) => setEditorPublished(e.target.checked)}
                     className="h-4 w-4 rounded border-sl-border accent-sl-accent"
                   />
-                  Für Team freigegeben
+                  Für {scopeZielWort} freigegeben
                 </label>
               </div>
             )}
+
+            <div className="md:col-span-12 flex flex-col gap-2 border-t border-sl-border pt-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex-1 space-y-1">
+                <label htmlFor="pdfme-edit-modules" className="block text-xs text-sl-muted">
+                  Export-Zielmodule (SidelineOS pluginId, kommagetrennt — z. B. playbook, attendance)
+                </label>
+                <input
+                  id="pdfme-edit-modules"
+                  type="text"
+                  value={editorTargetModulesText}
+                  onChange={(e) => setEditorTargetModulesText(e.target.value)}
+                  placeholder="z. B. playbook, roster"
+                  className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 font-mono text-xs text-sl-primary"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 sm:pt-5">
+                {MODUL_VORSCHLAEGE.map((mod) => {
+                  const aktiv = editorTargetModulesText
+                    .split(',')
+                    .map((s) => s.trim().toLowerCase())
+                    .includes(mod);
+                  return (
+                    <button
+                      key={mod}
+                      type="button"
+                      onClick={() =>
+                        setEditorTargetModulesText((prev) => toggleModulInText(prev, mod))
+                      }
+                      className={`rounded-md border px-2 py-1 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                        aktiv
+                          ? 'border-sl-accent bg-sl-elevated text-sl-heading font-medium'
+                          : 'border-sl-border bg-sl-canvas text-sl-muted hover:text-sl-primary'
+                      }`}
+                    >
+                      {aktiv ? `✓ ${mod}` : `+ ${mod}`}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
 
@@ -603,8 +700,10 @@ export function TeamTemplatesPanel({
           </h1>
           <p className="text-sm text-sl-muted">
             {istUserScope
-              ? 'Persönliche PDF-Vorlagen gestalten oder aus dem Katalog in deinen Bereich übernehmen.'
-              : 'Team-Vorlagen gestalten, aus dem Katalog übernehmen und nach Prüfung für Team-Mitglieder freigeben.'}
+              ? 'Persönliche PDF-Vorlagen gestalten, für Ziel-Module markieren oder aus dem Katalog übernehmen.'
+              : istClubScope
+                ? 'Vereinsweite PDF-Vorlagen gestalten, Ziel-Module verknüpfen und nach Prüfung für alle Vereinsmitglieder freigeben.'
+                : 'Team-Vorlagen gestalten, Ziel-Module verknüpfen und nach Prüfung für Team-Mitglieder freigeben.'}
           </p>
         </div>
 
@@ -636,7 +735,7 @@ export function TeamTemplatesPanel({
                 : 'text-sl-muted hover:text-sl-primary'
             }`}
           >
-            {istUserScope ? 'Eigene Vorlagen' : 'Team-Vorlagen'} ({templates.length})
+            {istUserScope ? 'Eigene Vorlagen' : istClubScope ? 'Vereins-Vorlagen' : 'Team-Vorlagen'} ({templates.length})
           </button>
           <button
             type="button"
@@ -775,7 +874,7 @@ export function TeamTemplatesPanel({
               </select>
             </div>
 
-            <div className="md:col-span-12 space-y-1.5">
+            <div className="md:col-span-6 space-y-1.5">
               <label htmlFor="pdfme-new-desc" className="block text-xs font-medium text-sl-muted">
                 Beschreibung (optional)
               </label>
@@ -783,10 +882,24 @@ export function TeamTemplatesPanel({
                 id="pdfme-new-desc"
                 type="text"
                 maxLength={500}
-                placeholder="Wofür wird diese Vorlage im Team genutzt?"
+                placeholder={`Wofür wird diese Vorlage genutzt?`}
                 value={neuBeschreibung}
                 onChange={(e) => setNeuBeschreibung(e.target.value)}
                 className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
+              />
+            </div>
+
+            <div className="md:col-span-6 space-y-1.5">
+              <label htmlFor="pdfme-new-modules" className="block text-xs font-medium text-sl-muted">
+                Export-Zielmodule (optional, SidelineOS pluginId)
+              </label>
+              <input
+                id="pdfme-new-modules"
+                type="text"
+                placeholder="z. B. playbook, attendance, roster"
+                value={neuTargetModulesText}
+                onChange={(e) => setNeuTargetModulesText(e.target.value)}
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 font-mono text-xs text-sl-primary"
               />
             </div>
           </div>
@@ -906,6 +1019,14 @@ export function TeamTemplatesPanel({
                         )}
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{feldZahl} Felder</span>
+                        {tpl.targetModules.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-sl-primary">
+                              Export-Module: {tpl.targetModules.join(', ')}
+                            </span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
                           Geändert {formatiereZeitpunkt(tpl.updatedAt)}
@@ -1112,6 +1233,14 @@ export function TeamTemplatesPanel({
                         <span className="font-mono tabular-nums">
                           {eintrag.placeholders.length} Platzhalter
                         </span>
+                        {eintrag.targetModules && eintrag.targetModules.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-sl-primary">
+                              Module: {eintrag.targetModules.join(', ')}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -1129,7 +1258,9 @@ export function TeamTemplatesPanel({
                             ? 'Erneut als Kopie importieren'
                             : istUserScope
                               ? 'In meinen Bereich importieren'
-                              : 'Für Team importieren'}
+                              : istClubScope
+                                ? 'Für Verein importieren'
+                                : 'Für Team importieren'}
                       </button>
                     </div>
                   </div>

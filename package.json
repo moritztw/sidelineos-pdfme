@@ -1,7 +1,7 @@
 {
   "name": "sidelineos-pdfme",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "PDF-Template-Designer und Katalog-Synchronisation für SidelineOS-Core (SDK v2.0)",
   "license": "AGPL-3.0-only",
   "type": "module",

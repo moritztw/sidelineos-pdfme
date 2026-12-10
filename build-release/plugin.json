@@ -2,7 +2,7 @@
   "id": "pdfme",
   "name": "PDF-Templates (pdfme)",
   "kurzbeschreibung": "Team-spezifischer PDF-Template-Designer auf Basis von pdfme mit nachladbarem Katalog.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "sdkVersion": "2.0",
   "minCoreVersion": "0.2.0",
   "author": "moritztw",
@@ -11,6 +11,7 @@
   "permissions": [
     "db:plugin-schema",
     "storage:user-rw",
+    "storage:club-rw",
     "storage:team-rw",
     "ui:club-panel",
     "ui:system-panel"

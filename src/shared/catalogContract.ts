@@ -30,6 +30,7 @@ export interface KatalogTemplateEintrag {
   sampleDataPath?: string;
   sha256: string;
   placeholders: string[];
+  targetModules?: string[];
 }
 
 export interface KatalogDokument {
@@ -39,9 +40,55 @@ export interface KatalogDokument {
 }
 
 const SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
+export const MODUL_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,47}[a-z0-9]$|^[a-z0-9]$/;
+export const MAX_TARGET_MODULES = 20;
 const SEMVER_REGEX = /^\d+\.\d+\.\d+$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
 const REL_PFAD_REGEX = /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
+
+export function istGueltigeModulId(wert: unknown): wert is string {
+  return typeof wert === 'string' && MODUL_ID_REGEX.test(wert.trim());
+}
+
+/**
+ * Validiert und dedupliziert eine Liste von Ziel-Modul-IDs (SidelineOS pluginId-Slugs).
+ */
+export function bereinigeTargetModules(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  const liste = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : null;
+  if (!liste) {
+    throw new Error('targetModules muss ein Array von gültigen SidelineOS-Modul-IDs sein.');
+  }
+  const ergebnis: string[] = [];
+  const gesehen = new Set<string>();
+  for (const eintrag of liste) {
+    if (typeof eintrag !== 'string') {
+      throw new Error('Jede Modul-ID in targetModules muss ein String sein.');
+    }
+    const bereinigt = eintrag.trim().toLowerCase();
+    if (!bereinigt) continue;
+    if (!MODUL_ID_REGEX.test(bereinigt)) {
+      throw new Error(
+        `Ungültige Modul-ID "${bereinigt}" (erlaubt: Kleinbuchstaben, Ziffern und Bindestriche, 1–49 Zeichen).`
+      );
+    }
+    if (!gesehen.has(bereinigt)) {
+      gesehen.add(bereinigt);
+      ergebnis.push(bereinigt);
+    }
+  }
+  if (ergebnis.length > MAX_TARGET_MODULES) {
+    throw new Error(`Maximal ${MAX_TARGET_MODULES} Ziel-Module pro Template zulässig.`);
+  }
+  return ergebnis;
+}
 
 export function istSichererRelativerPfad(pfad: unknown): pfad is string {
   if (typeof pfad !== 'string') return false;
@@ -141,6 +188,17 @@ export function validiereKatalogDokument(raw: unknown): KatalogDokument {
       throw new Error(`Template "${e.id}" benötigt ein gültiges "placeholders"-Array.`);
     }
 
+    let targetModules: string[] | undefined;
+    if (e.targetModules !== undefined) {
+      try {
+        targetModules = bereinigeTargetModules(e.targetModules);
+      } catch (err) {
+        throw new Error(
+          `Template "${e.id}": ${err instanceof Error ? err.message : 'Ungültige targetModules.'}`
+        );
+      }
+    }
+
     templates.push({
       id: e.id,
       name: e.name.trim(),
@@ -156,6 +214,7 @@ export function validiereKatalogDokument(raw: unknown): KatalogDokument {
       ...(e.sampleDataPath ? { sampleDataPath: e.sampleDataPath } : {}),
       sha256: e.sha256,
       placeholders: e.placeholders as string[],
+      ...(targetModules && targetModules.length > 0 ? { targetModules } : {}),
     });
   }
 

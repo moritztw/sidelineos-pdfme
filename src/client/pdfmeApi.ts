@@ -1,7 +1,9 @@
 import type { Template } from '@pdfme/common';
 import type { KatalogKategorie, KatalogTemplateEintrag } from '../shared/catalogContract.ts';
+import type { TemplateFeldInfo } from '../shared/pdfmePlugins.ts';
 
 export type ApiFetchFn = (subPfad: string, init?: RequestInit) => Promise<Response>;
+export type TemplateScopeTypDto = 'user' | 'club' | 'team';
 
 export interface KatalogQuelleDto {
   id: string;
@@ -24,11 +26,12 @@ export interface KatalogTemplateDto extends KatalogTemplateEintrag {
 
 export interface TeamTemplateDto {
   id: string;
-  scopeType: 'user' | 'team';
+  scopeType: TemplateScopeTypDto;
   ownerUserUuid: string | null;
   clubId: string | null;
   teamId: string | null;
   published: boolean;
+  targetModules: string[];
   name: string;
   description: string;
   category: KatalogKategorie;
@@ -47,6 +50,44 @@ export interface TeamTemplateDto {
   updatedAt: string;
 }
 
+export interface ExportTemplateDto {
+  id: string;
+  scopeType: TemplateScopeTypDto;
+  name: string;
+  description: string;
+  category: KatalogKategorie;
+  domain: string;
+  targetModules: string[];
+  fields: TemplateFeldInfo[];
+  pageCount: number;
+  updatedAt: string;
+}
+
+export interface ExportHandoffErgebnisDto {
+  handoffId: string;
+  templateId: string;
+  templateName: string;
+  scopeType: TemplateScopeTypDto;
+  sourceModule: string;
+  fileName: string | null;
+  expiresAt: string;
+  openQuery: string;
+}
+
+export interface ExportHandoffDetailDto {
+  handoff: {
+    id: string;
+    userUuid: string;
+    templateId: string;
+    sourceModule: string;
+    fileName: string | null;
+    inputs: Record<string, string>[];
+    expiresAt: string;
+    createdAt: string;
+  };
+  template: TeamTemplateDto;
+}
+
 export interface SyncEinzelErgebnisDto {
   sourceId: string;
   ok: boolean;
@@ -60,6 +101,12 @@ export const KATEGORIE_LABELS: Record<KatalogKategorie, string> = {
   playbook: 'Playbook',
   attendance: 'Anwesenheit',
   general: 'Allgemein',
+};
+
+export const SCOPE_LABELS: Record<TemplateScopeTypDto, string> = {
+  user: 'Persönlich',
+  club: 'Verein',
+  team: 'Team',
 };
 
 export class PdfmeApiFehler extends Error {
@@ -189,7 +236,7 @@ export async function ladeKatalogTemplatesApi(
 }
 
 // =============================================================================
-// Team-/Club-Scope API (/admin/club/pdfme-templates)
+// User-/Club-/Team-Scope API
 // =============================================================================
 
 function mitTeamQuery(pfad: string, teamId?: string): string {
@@ -205,13 +252,13 @@ export async function ladeTeamTemplatesApi(
   templates: TeamTemplateDto[];
   isReadOnly: boolean;
   canDesign?: boolean;
-  scopeType?: 'user' | 'team';
+  scopeType?: TemplateScopeTypDto;
 }> {
   return apiJson<{
     templates: TeamTemplateDto[];
     isReadOnly: boolean;
     canDesign?: boolean;
-    scopeType?: 'user' | 'team';
+    scopeType?: TemplateScopeTypDto;
   }>(apiFetch, mitTeamQuery('/templates', teamId));
 }
 
@@ -225,6 +272,7 @@ export async function erstelleTeamTemplateApi(
     templateJson: Template;
     sampleData?: Record<string, string>[];
     published?: boolean;
+    targetModules?: string[];
   },
   teamId?: string
 ): Promise<TeamTemplateDto> {
@@ -250,6 +298,7 @@ export async function aktualisiereTeamTemplateApi(
     templateJson?: Template;
     sampleData?: Record<string, string>[];
     published?: boolean;
+    targetModules?: string[];
   },
   teamId?: string
 ): Promise<TeamTemplateDto> {
@@ -279,6 +328,7 @@ export async function loescheTeamTemplateApi(
 export interface RenderErgebnisDto {
   templateId: string;
   templateName: string;
+  scopeType?: TemplateScopeTypDto;
   mimeType: 'application/pdf';
   fileName: string;
   byteLength: number;
@@ -289,7 +339,12 @@ export interface RenderErgebnisDto {
 
 export async function importiereKatalogTemplateApi(
   apiFetch: ApiFetchFn,
-  payload: { sourceId: string; catalogTemplateId: string; name?: string },
+  payload: {
+    sourceId: string;
+    catalogTemplateId: string;
+    name?: string;
+    targetModules?: string[];
+  },
   teamId?: string
 ): Promise<TeamTemplateDto> {
   const data = await apiJson<{ template: TeamTemplateDto }>(
@@ -316,6 +371,66 @@ export async function rendereTemplateUeberServerApi(
       method: 'POST',
       body: JSON.stringify(payload),
     }
+  );
+}
+
+// =============================================================================
+// Cross-Plugin Export-API (ebenenübergreifend: user + club + team)
+// =============================================================================
+
+export async function ladeExportTemplatesApi(
+  apiFetch: ApiFetchFn,
+  moduleId?: string
+): Promise<{
+  module: string | null;
+  includedScopes: TemplateScopeTypDto[];
+  templates: ExportTemplateDto[];
+}> {
+  const query = moduleId ? `?module=${encodeURIComponent(moduleId)}` : '';
+  return apiJson<{
+    module: string | null;
+    includedScopes: TemplateScopeTypDto[];
+    templates: ExportTemplateDto[];
+  }>(apiFetch, `/export/templates${query}`);
+}
+
+export async function rendereExportTemplateApi(
+  apiFetch: ApiFetchFn,
+  templateId: string,
+  payload: { inputs?: Record<string, unknown>[]; fileName?: string } = {}
+): Promise<RenderErgebnisDto> {
+  return apiJson<RenderErgebnisDto>(
+    apiFetch,
+    `/export/templates/${encodeURIComponent(templateId)}/render`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function erstelleExportHandoffApi(
+  apiFetch: ApiFetchFn,
+  payload: {
+    templateId: string;
+    sourceModule: string;
+    inputs: Record<string, unknown>[];
+    fileName?: string;
+  }
+): Promise<ExportHandoffErgebnisDto> {
+  return apiJson<ExportHandoffErgebnisDto>(apiFetch, '/export/handoffs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function ladeExportHandoffApi(
+  apiFetch: ApiFetchFn,
+  handoffId: string
+): Promise<ExportHandoffDetailDto> {
+  return apiJson<ExportHandoffDetailDto>(
+    apiFetch,
+    `/export/handoffs/${encodeURIComponent(handoffId)}`
   );
 }
 

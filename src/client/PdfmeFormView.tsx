@@ -23,6 +23,10 @@ export interface PdfmeFormViewProps {
   templateName: string;
   templateJson: Template;
   sampleData?: Record<string, string>[];
+  /** Optional vorbefüllte Daten aus einem anderen SidelineOS-Modul (Option C Handoff). */
+  initialInputs?: Record<string, string>[];
+  initialFileName?: string | null;
+  sourceModuleLabel?: string | null;
   locale: 'de' | 'en';
   kontextLabel?: string;
 }
@@ -37,6 +41,9 @@ export function PdfmeFormView({
   templateName,
   templateJson,
   sampleData,
+  initialInputs,
+  initialFileName,
+  sourceModuleLabel,
   locale,
   kontextLabel,
 }: PdfmeFormViewProps) {
@@ -44,7 +51,7 @@ export function PdfmeFormView({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const formRef = useRef<Form | null>(null);
 
-  const [dateiname, setDateiname] = useState(templateName);
+  const [dateiname, setDateiname] = useState(initialFileName?.trim() || templateName);
   const [istVollbild, setIstVollbild] = useState(false);
   const [generiertPdf, setGeneriertPdf] = useState(false);
   const [pdfVorschauUrl, setPdfVorschauUrl] = useState<string | null>(null);
@@ -59,17 +66,24 @@ export function PdfmeFormView({
   }, []);
 
   useEffect(() => {
-    setDateiname(templateName);
-  }, [templateId, templateName]);
+    setDateiname(initialFileName?.trim() || templateName);
+  }, [templateId, templateName, initialFileName]);
 
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
 
     setFehler(null);
-    setStatusMeldung(null);
+    setStatusMeldung(
+      sourceModuleLabel
+        ? `Vorausgefüllt mit Daten aus Modul „${sourceModuleLabel}“ — Werte können vor dem PDF-Export angepasst werden.`
+        : null
+    );
 
-    const startInputs = erstelleVorschauInputs(templateJson, sampleData);
+    const startInputs =
+      Array.isArray(initialInputs) && initialInputs.length > 0
+        ? initialInputs
+        : erstelleVorschauInputs(templateJson, sampleData);
     const uiLang = locale === 'de' ? 'de' : 'en';
 
     try {
@@ -100,7 +114,7 @@ export function PdfmeFormView({
       }
       container.innerHTML = '';
     };
-  }, [templateId, templateJson, sampleData, locale]);
+  }, [templateId, templateJson, sampleData, initialInputs, sourceModuleLabel, locale]);
 
   useEffect(() => {
     return () => {
@@ -166,9 +180,16 @@ export function PdfmeFormView({
 
   const handleZuruecksetzen = () => {
     if (!formRef.current) return;
-    const basis = erstelleVorschauInputs(templateJson, sampleData);
+    const basis =
+      Array.isArray(initialInputs) && initialInputs.length > 0
+        ? initialInputs
+        : erstelleVorschauInputs(templateJson, sampleData);
     formRef.current.setInputs(structuredClone(basis));
-    setStatusMeldung('Eingaben auf Standardwerte zurückgesetzt.');
+    setStatusMeldung(
+      sourceModuleLabel
+        ? `Eingaben auf die übergebenen Daten aus „${sourceModuleLabel}“ zurückgesetzt.`
+        : 'Eingaben auf Standardwerte zurückgesetzt.'
+    );
     setFehler(null);
   };
 
@@ -221,7 +242,9 @@ export function PdfmeFormView({
             </div>
             <div className="text-xs text-sl-muted">
               {kontextLabel ? `${kontextLabel} · ` : ''}
-              Ausfüll- & Export-Modus (Layout geschützt)
+              {sourceModuleLabel
+                ? `Vorausgefüllt aus „${sourceModuleLabel}“ · Layout geschützt`
+                : 'Ausfüll- & Export-Modus (Layout geschützt)'}
             </div>
           </div>
 

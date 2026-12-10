@@ -3,9 +3,15 @@ import type { Template } from '@pdfme/common';
 import type { PluginDbScope } from '@sidelineos/plugin-sdk';
 import {
   GUELTIGE_KATALOG_KATEGORIEN,
+  bereinigeTargetModules,
+  istGueltigeModulId,
   validierePdfmeTemplateJson,
   type KatalogKategorie,
 } from '../shared/catalogContract.ts';
+import {
+  extrahiereTemplateFelder,
+  type TemplateFeldInfo,
+} from '../shared/pdfmePlugins.ts';
 import {
   PdfmeBackendFehler,
   holeKatalogTemplatesMitTtl,
@@ -13,10 +19,11 @@ import {
   type PdfmeServerDeps,
 } from './catalogSync.ts';
 
-export type TemplateScopeTyp = 'user' | 'team';
+export type TemplateScopeTyp = 'user' | 'club' | 'team';
 
 export type TemplateScopeZiel =
   | { scopeType: 'user'; ownerUserUuid: string }
+  | { scopeType: 'club'; clubId: string }
   | { scopeType: 'team'; clubId: string; teamId: string };
 
 export interface TeamTemplateDatensatz {
@@ -26,6 +33,7 @@ export interface TeamTemplateDatensatz {
   clubId: string | null;
   teamId: string | null;
   published: boolean;
+  targetModules: string[];
   name: string;
   description: string;
   category: KatalogKategorie;
@@ -44,6 +52,37 @@ export interface TeamTemplateDatensatz {
   updatedAt: string;
 }
 
+export interface ExportTemplateZusammenfassung {
+  id: string;
+  scopeType: TemplateScopeTyp;
+  name: string;
+  description: string;
+  category: KatalogKategorie;
+  domain: string;
+  targetModules: string[];
+  fields: TemplateFeldInfo[];
+  pageCount: number;
+  updatedAt: string;
+}
+
+export interface ExportHandoffDatensatz {
+  id: string;
+  userUuid: string;
+  templateId: string;
+  sourceModule: string;
+  fileName: string | null;
+  inputs: Record<string, string>[];
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface ExportKontextFilter {
+  userUuid: string;
+  clubId?: string | null;
+  teamId?: string | null;
+  moduleId?: string | null;
+}
+
 interface TeamTemplateDbZeile {
   id: string;
   scope_type: string;
@@ -51,6 +90,7 @@ interface TeamTemplateDbZeile {
   club_id: string | null;
   team_id: string | null;
   published: boolean;
+  target_modules: unknown;
   name: string;
   description: string;
   category: string;
@@ -67,7 +107,20 @@ interface TeamTemplateDbZeile {
   updated_at: string | Date;
 }
 
-const SELECT_SPALTEN = `id, scope_type, owner_user_uuid, club_id, team_id, published, name,
+interface ExportHandoffDbZeile {
+  id: string;
+  user_uuid: string;
+  template_id: string;
+  source_module: string;
+  file_name: string | null;
+  inputs_json: unknown;
+  expires_at: string | Date;
+  created_at: string | Date;
+}
+
+export const EXPORT_HANDOFF_TTL_MS = 30 * 60 * 1000; // 30 Minuten
+
+const SELECT_SPALTEN = `id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules, name,
   description, category, domain, template_json, sample_data_json, base_pdf_storage_key,
   catalog_source_id, catalog_template_id, catalog_version, created_by, updated_by,
   created_at, updated_at`;
@@ -88,6 +141,29 @@ function parseJsonWert<T>(wert: unknown, fallback: T): T {
     }
   }
   return wert as T;
+}
+
+function parseStringArray(wert: unknown): string[] {
+  if (Array.isArray(wert)) {
+    return wert.filter((e): e is string => typeof e === 'string' && e.trim().length > 0);
+  }
+  if (typeof wert === 'string') {
+    const getrimmt = wert.trim();
+    if (getrimmt.startsWith('{') && getrimmt.endsWith('}')) {
+      const innen = getrimmt.slice(1, -1).trim();
+      if (!innen) return [];
+      return innen
+        .split(',')
+        .map((s) => s.replace(/^"|"$/g, '').trim())
+        .filter(Boolean);
+    }
+  }
+  return [];
+}
+
+function parseScopeTyp(wert: string): TemplateScopeTyp {
+  if (wert === 'user' || wert === 'club' || wert === 'team') return wert;
+  return 'team';
 }
 
 function bereinigeKategorie(raw: unknown): KatalogKategorie {
@@ -119,6 +195,18 @@ function bereinigeSampleData(raw: unknown): Record<string, string>[] {
   return raw as Record<string, string>[];
 }
 
+function validiereTargetModulesFehlerfrei(raw: unknown): string[] {
+  try {
+    return bereinigeTargetModules(raw);
+  } catch (err) {
+    throw new PdfmeBackendFehler(
+      err instanceof Error ? err.message : 'Ungültige targetModules.',
+      400,
+      'INVALID_TARGET_MODULES'
+    );
+  }
+}
+
 function baueScopeWhere(ziel: TemplateScopeZiel): { klausel: string; params: unknown[] } {
   if (ziel.scopeType === 'user') {
     return {
@@ -126,10 +214,55 @@ function baueScopeWhere(ziel: TemplateScopeZiel): { klausel: string; params: unk
       params: [ziel.ownerUserUuid],
     };
   }
+  if (ziel.scopeType === 'club') {
+    return {
+      klausel: `scope_type = 'club' AND club_id = $1 AND team_id IS NULL`,
+      params: [ziel.clubId],
+    };
+  }
   return {
     klausel: `scope_type = 'team' AND club_id = $1 AND team_id = $2`,
     params: [ziel.clubId, ziel.teamId],
   };
+}
+
+function baueExportSichtbarkeitWhere(kontext: ExportKontextFilter): {
+  klausel: string;
+  params: unknown[];
+} {
+  const params: unknown[] = [kontext.userUuid];
+  const zweige: string[] = [`(scope_type = 'user' AND owner_user_uuid = $1)`];
+
+  if (kontext.clubId) {
+    params.push(kontext.clubId);
+    const clubIdx = params.length;
+    zweige.push(`(scope_type = 'club' AND club_id = $${clubIdx} AND team_id IS NULL AND published = TRUE)`);
+
+    if (kontext.teamId) {
+      params.push(kontext.teamId);
+      const teamIdx = params.length;
+      zweige.push(
+        `(scope_type = 'team' AND club_id = $${clubIdx} AND team_id = $${teamIdx} AND published = TRUE)`
+      );
+    }
+  }
+
+  let klausel = `(${zweige.join(' OR ')})`;
+
+  if (kontext.moduleId) {
+    const modul = kontext.moduleId.trim().toLowerCase();
+    if (!istGueltigeModulId(modul)) {
+      throw new PdfmeBackendFehler(
+        `Ungültige Modul-ID "${kontext.moduleId}".`,
+        400,
+        'INVALID_MODULE_ID'
+      );
+    }
+    params.push([modul]);
+    klausel = `${klausel} AND target_modules @> $${params.length}::text[]`;
+  }
+
+  return { klausel, params };
 }
 
 function mappeTeamTemplate(
@@ -147,11 +280,12 @@ function mappeTeamTemplate(
 
   return {
     id: zeile.id,
-    scopeType: zeile.scope_type === 'user' ? 'user' : 'team',
+    scopeType: parseScopeTyp(zeile.scope_type),
     ownerUserUuid: zeile.owner_user_uuid ?? null,
     clubId: zeile.club_id ?? null,
     teamId: zeile.team_id ?? null,
     published: Boolean(zeile.published),
+    targetModules: parseStringArray(zeile.target_modules),
     name: zeile.name,
     description: zeile.description ?? '',
     category: KATEGORIEN_SET.has(zeile.category)
@@ -173,6 +307,21 @@ function mappeTeamTemplate(
     updatedBy: zeile.updated_by,
     createdAt: formatIso(zeile.created_at),
     updatedAt: formatIso(zeile.updated_at),
+  };
+}
+
+function mappeExportZusammenfassung(tpl: TeamTemplateDatensatz): ExportTemplateZusammenfassung {
+  return {
+    id: tpl.id,
+    scopeType: tpl.scopeType,
+    name: tpl.name,
+    description: tpl.description,
+    category: tpl.category,
+    domain: tpl.domain,
+    targetModules: tpl.targetModules,
+    fields: extrahiereTemplateFelder(tpl.templateJson),
+    pageCount: Math.max(1, tpl.templateJson.schemas.length),
+    updatedAt: tpl.updatedAt,
   };
 }
 
@@ -234,6 +383,145 @@ export async function holeTemplate(
   return mappeTeamTemplate(res.rows[0], versionen);
 }
 
+/**
+ * Ebenenübergreifende Abfrage aller für den Nutzer im aktuellen Kontext nutzbaren Export-Templates
+ * (eigene user-Templates + freigegebene club-Templates + freigegebene team-Templates),
+ * optional gefiltert auf eine SidelineOS-Modul-ID (`target_modules`).
+ */
+export async function listeExportTemplatesFuerKontext(
+  db: PluginDbScope,
+  kontext: ExportKontextFilter
+): Promise<ExportTemplateZusammenfassung[]> {
+  const { klausel, params } = baueExportSichtbarkeitWhere(kontext);
+  const res = await db.query<TeamTemplateDbZeile>(
+    `SELECT ${SELECT_SPALTEN}
+     FROM team_templates
+     WHERE ${klausel}
+     ORDER BY updated_at DESC`,
+    params
+  );
+  const leer = new Map<string, string>();
+  return res.rows.map((z) => mappeExportZusammenfassung(mappeTeamTemplate(z, leer)));
+}
+
+/**
+ * Lädt ein einzelnes Template über alle für den Nutzer im aktuellen Kontext zugelassenen Ebenen
+ * (eigene user-Templates + freigegebene club-/team-Templates).
+ */
+export async function findeExportTemplateFuerKontext(
+  db: PluginDbScope,
+  kontext: ExportKontextFilter,
+  templateId: string
+): Promise<TeamTemplateDatensatz | null> {
+  const { klausel, params } = baueExportSichtbarkeitWhere({
+    userUuid: kontext.userUuid,
+    clubId: kontext.clubId,
+    teamId: kontext.teamId,
+  });
+  const idIdx = params.length + 1;
+  const res = await db.query<TeamTemplateDbZeile>(
+    `SELECT ${SELECT_SPALTEN}
+     FROM team_templates
+     WHERE ${klausel} AND id = $${idIdx}`,
+    [...params, templateId]
+  );
+  if (!res.rows[0]) return null;
+  return mappeTeamTemplate(res.rows[0], new Map());
+}
+
+export async function erstelleExportHandoff(
+  db: PluginDbScope,
+  params: {
+    userUuid: string;
+    templateId: string;
+    sourceModule: string;
+    fileName?: string | null;
+    inputs: Record<string, string>[];
+    now?: () => Date;
+  }
+): Promise<ExportHandoffDatensatz> {
+  const sourceModule = params.sourceModule.trim().toLowerCase();
+  if (!istGueltigeModulId(sourceModule)) {
+    throw new PdfmeBackendFehler(
+      `Ungültige Quell-Modul-ID "${params.sourceModule}".`,
+      400,
+      'INVALID_MODULE_ID'
+    );
+  }
+
+  const jetzt = (params.now ?? (() => new Date()))();
+  const ablauf = new Date(jetzt.getTime() + EXPORT_HANDOFF_TTL_MS);
+  const id = `hof-${crypto.randomUUID()}`;
+  const fileName =
+    typeof params.fileName === 'string' && params.fileName.trim()
+      ? params.fileName.trim().slice(0, 120)
+      : null;
+
+  // Abgelaufene Handoffs des Nutzers direkt aufräumen
+  await db.query(
+    `DELETE FROM export_handoffs WHERE user_uuid = $1 AND expires_at <= $2`,
+    [params.userUuid, jetzt.toISOString()]
+  );
+
+  const res = await db.query<ExportHandoffDbZeile>(
+    `INSERT INTO export_handoffs (
+       id, user_uuid, template_id, source_module, file_name, inputs_json, expires_at
+     )
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+     RETURNING id, user_uuid, template_id, source_module, file_name, inputs_json, expires_at, created_at`,
+    [
+      id,
+      params.userUuid,
+      params.templateId,
+      sourceModule,
+      fileName,
+      JSON.stringify(params.inputs),
+      ablauf.toISOString(),
+    ]
+  );
+
+  const zeile = res.rows[0];
+  return {
+    id: zeile.id,
+    userUuid: zeile.user_uuid,
+    templateId: zeile.template_id,
+    sourceModule: zeile.source_module,
+    fileName: zeile.file_name ?? null,
+    inputs: parseJsonWert<Record<string, string>[]>(zeile.inputs_json, []),
+    expiresAt: formatIso(zeile.expires_at),
+    createdAt: formatIso(zeile.created_at),
+  };
+}
+
+export async function holeExportHandoff(
+  db: PluginDbScope,
+  params: {
+    userUuid: string;
+    handoffId: string;
+    now?: () => Date;
+  }
+): Promise<ExportHandoffDatensatz | null> {
+  const jetzt = (params.now ?? (() => new Date()))();
+  const res = await db.query<ExportHandoffDbZeile>(
+    `SELECT id, user_uuid, template_id, source_module, file_name, inputs_json, expires_at, created_at
+     FROM export_handoffs
+     WHERE id = $1 AND user_uuid = $2 AND expires_at > $3`,
+    [params.handoffId, params.userUuid, jetzt.toISOString()]
+  );
+  const zeile = res.rows[0];
+  if (!zeile) return null;
+  return {
+    id: zeile.id,
+    userUuid: zeile.user_uuid,
+    templateId: zeile.template_id,
+    sourceModule: zeile.source_module,
+    fileName: zeile.file_name ?? null,
+    inputs: parseJsonWert<Record<string, string>[]>(zeile.inputs_json, []),
+    expiresAt: formatIso(zeile.expires_at),
+    createdAt: formatIso(zeile.created_at),
+  };
+}
+
 export async function erstelleTemplate(
   db: PluginDbScope,
   input: {
@@ -247,6 +535,7 @@ export async function erstelleTemplate(
     sampleData?: unknown;
     basePdfStorageKey?: unknown;
     published?: unknown;
+    targetModules?: unknown;
   }
 ): Promise<TeamTemplateDatensatz> {
   const name = typeof input.name === 'string' ? input.name.trim() : '';
@@ -258,12 +547,13 @@ export async function erstelleTemplate(
   const domain = bereinigeDomain(input.domain);
   const templateJson = validierePdfmeTemplateJson(input.templateJson);
   const sampleData = bereinigeSampleData(input.sampleData);
+  const targetModules = validiereTargetModulesFehlerfrei(input.targetModules);
   const basePdfStorageKey =
     typeof input.basePdfStorageKey === 'string' && input.basePdfStorageKey.trim()
       ? input.basePdfStorageKey.trim()
       : null;
 
-  // Persönliche Templates sind für den Besitzer direkt nutzbar; neue Team-Templates erfordern explizite Freigabe
+  // Persönliche Templates sind für den Besitzer direkt nutzbar; Team- & Vereins-Templates erfordern explizite Freigabe
   const published =
     input.ziel.scopeType === 'user'
       ? input.published !== undefined
@@ -273,17 +563,20 @@ export async function erstelleTemplate(
 
   const id = `tpl-${crypto.randomUUID().slice(0, 12)}`;
   const ownerUserUuid = input.ziel.scopeType === 'user' ? input.ziel.ownerUserUuid : null;
-  const clubId = input.ziel.scopeType === 'team' ? input.ziel.clubId : null;
+  const clubId =
+    input.ziel.scopeType === 'team' || input.ziel.scopeType === 'club'
+      ? input.ziel.clubId
+      : null;
   const teamId = input.ziel.scopeType === 'team' ? input.ziel.teamId : null;
 
   const res = await db.query<TeamTemplateDbZeile>(
     `INSERT INTO team_templates (
-       id, scope_type, owner_user_uuid, club_id, team_id, published,
+       id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules,
        name, description, category, domain,
        template_json, sample_data_json, base_pdf_storage_key,
        created_by, updated_by
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $14)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $15)
      RETURNING ${SELECT_SPALTEN}`,
     [
       id,
@@ -292,6 +585,7 @@ export async function erstelleTemplate(
       clubId,
       teamId,
       published,
+      targetModules,
       name,
       description,
       category,
@@ -320,6 +614,7 @@ export async function aktualisiereTemplate(
       sampleData?: unknown;
       basePdfStorageKey?: unknown;
       published?: unknown;
+      targetModules?: unknown;
     };
   },
   deps: PdfmeServerDeps = {}
@@ -386,6 +681,11 @@ export async function aktualisiereTemplate(
   const published =
     params.patch.published !== undefined ? Boolean(params.patch.published) : Boolean(aktuell.published);
 
+  const targetModules =
+    params.patch.targetModules !== undefined
+      ? validiereTargetModulesFehlerfrei(params.patch.targetModules)
+      : parseStringArray(aktuell.target_modules);
+
   const now = (deps.now ?? (() => new Date()))();
   const baseParamCount = scope.params.length + 1;
   const p = (offset: number) => `$${baseParamCount + offset}`;
@@ -400,8 +700,9 @@ export async function aktualisiereTemplate(
          sample_data_json = ${p(6)}::jsonb,
          base_pdf_storage_key = ${p(7)},
          published = ${p(8)},
-         updated_by = ${p(9)},
-         updated_at = ${p(10)}
+         target_modules = ${p(9)}::text[],
+         updated_by = ${p(10)},
+         updated_at = ${p(11)}
      WHERE ${scope.klausel} AND id = $${idIdx}
      RETURNING ${SELECT_SPALTEN}`,
     [
@@ -415,6 +716,7 @@ export async function aktualisiereTemplate(
       JSON.stringify(sampleData),
       basePdfStorageKey,
       published,
+      targetModules,
       params.userUuid,
       now.toISOString(),
     ]
@@ -438,8 +740,8 @@ export async function loescheTemplate(
 }
 
 /**
- * Copy-on-Import: Übernimmt ein Katalog-Template als eigenständige Kopie im User- oder Team-Scope.
- * Team-Importe starten standardmäßig als Entwurf (published = false) bis zur Freigabe durch den Ersteller/Admin.
+ * Copy-on-Import: Übernimmt ein Katalog-Template als eigenständige Kopie im User-, Club- oder Team-Scope.
+ * Team- & Club-Importe starten standardmäßig als Entwurf (published = false) bis zur expliziten Freigabe.
  */
 export async function importiereKatalogTemplate(
   db: PluginDbScope,
@@ -450,6 +752,7 @@ export async function importiereKatalogTemplate(
     catalogTemplateId: string;
     customName?: unknown;
     published?: unknown;
+    targetModules?: unknown;
   },
   deps: PdfmeServerDeps = {}
 ): Promise<TeamTemplateDatensatz> {
@@ -471,19 +774,27 @@ export async function importiereKatalogTemplate(
         : true
       : Boolean(params.published);
 
+  const targetModules =
+    params.targetModules !== undefined
+      ? validiereTargetModulesFehlerfrei(params.targetModules)
+      : eintrag.targetModules ?? [];
+
   const id = `tpl-${crypto.randomUUID().slice(0, 12)}`;
   const ownerUserUuid = params.ziel.scopeType === 'user' ? params.ziel.ownerUserUuid : null;
-  const clubId = params.ziel.scopeType === 'team' ? params.ziel.clubId : null;
+  const clubId =
+    params.ziel.scopeType === 'team' || params.ziel.scopeType === 'club'
+      ? params.ziel.clubId
+      : null;
   const teamId = params.ziel.scopeType === 'team' ? params.ziel.teamId : null;
 
   const res = await db.query<TeamTemplateDbZeile>(
     `INSERT INTO team_templates (
-       id, scope_type, owner_user_uuid, club_id, team_id, published,
+       id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules,
        name, description, category, domain,
        template_json, sample_data_json, catalog_source_id, catalog_template_id,
        catalog_version, created_by, updated_by
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $16)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $17)
      RETURNING ${SELECT_SPALTEN}`,
     [
       id,
@@ -492,6 +803,7 @@ export async function importiereKatalogTemplate(
       clubId,
       teamId,
       published,
+      targetModules,
       name,
       eintrag.descriptionDe,
       eintrag.category,

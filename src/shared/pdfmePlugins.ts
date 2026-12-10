@@ -25,6 +25,43 @@ export const PDFME_SCHEMA_PLUGINS: Record<string, Plugin<any>> = {
   Datum: date,
 };
 
+export interface TemplateFeldInfo {
+  name: string;
+  type: string;
+  pageIndex: number;
+  readOnly: boolean;
+}
+
+/**
+ * Extrahiert alle benannten Schema-Felder eines pdfme-Templates als kompakte Metadatenliste
+ * für fremde SidelineOS-Module (GET /export/templates).
+ */
+export function extrahiereTemplateFelder(template: Template): TemplateFeldInfo[] {
+  const felder: TemplateFeldInfo[] = [];
+  const gesehen = new Set<string>();
+  for (let pageIndex = 0; pageIndex < template.schemas.length; pageIndex += 1) {
+    const seite = template.schemas[pageIndex] ?? [];
+    for (const feld of seite) {
+      if (!feld || typeof feld !== 'object') continue;
+      const name = typeof (feld as { name?: unknown }).name === 'string'
+        ? (feld as { name: string }).name.trim()
+        : '';
+      const type = typeof (feld as { type?: unknown }).type === 'string'
+        ? (feld as { type: string }).type.trim()
+        : 'text';
+      if (!name || gesehen.has(name)) continue;
+      gesehen.add(name);
+      felder.push({
+        name,
+        type,
+        pageIndex,
+        readOnly: Boolean((feld as { readOnly?: unknown }).readOnly),
+      });
+    }
+  }
+  return felder;
+}
+
 /**
  * Leitet für ein Template immer ein gültiges nicht-leeres inputs-Array ab.
  * Sind explizite Beispieldaten vorhanden, werden diese genutzt; andernfalls
@@ -72,6 +109,40 @@ export function normalisiereInputDatensatz(
     }
   }
   return ergebnis;
+}
+
+/**
+ * Verknüpft Daten eines fremden Moduls (1:1-Feldnamen-Matching) mit den Template-Feldern:
+ * - Vorhandene Schlüssel aus dem Modul überschreiben Standardwerte (Tabellen-Arrays werden zu JSON-Strings).
+ * - Fehlende Template-Felder fallen auf Template-Defaults zurück.
+ * - Unbekannte Modul-Schlüssel außerhalb des Templates werden ignoriert.
+ */
+export function fuelleInputDatensatzMitDefaults(
+  template: Template,
+  raw: Record<string, unknown>
+): Record<string, string> {
+  const normalisiert = normalisiereInputDatensatz(raw);
+  const basis = erstelleVorschauInputs(template)[0] ?? {};
+  const ergebnis: Record<string, string> = { ...basis };
+
+  const erlaubteFelder = new Set(Object.keys(basis));
+  for (const feld of extrahiereTemplateFelder(template)) {
+    if (!feld.readOnly) {
+      erlaubteFelder.add(feld.name);
+    }
+  }
+
+  // Wenn das Template bearbeitbare Felder hat, 1:1 mappen; zusätzliche unbekannte Schlüssel ignorieren
+  if (erlaubteFelder.size > 0) {
+    for (const feldName of erlaubteFelder) {
+      if (Object.prototype.hasOwnProperty.call(normalisiert, feldName)) {
+        ergebnis[feldName] = normalisiert[feldName];
+      }
+    }
+    return ergebnis;
+  }
+
+  return normalisiert;
 }
 
 export function baueSicherenPdfDateinamen(basis: string, fallback = 'sidelineos-dokument'): string {

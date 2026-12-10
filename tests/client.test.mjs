@@ -7,14 +7,18 @@ import {
   PdfmeApiFehler,
   aktualisiereKatalogQuelleApi,
   aktualisiereTeamTemplateApi,
+  erstelleExportHandoffApi,
   erstelleKatalogQuelleApi,
   erstelleTeamTemplateApi,
   importiereKatalogTemplateApi,
+  ladeExportHandoffApi,
+  ladeExportTemplatesApi,
   ladeKatalogQuellen,
   ladeKatalogTemplatesApi,
   ladeTeamTemplatesApi,
   loescheKatalogQuelleApi,
   loescheTeamTemplateApi,
+  rendereExportTemplateApi,
   rendereTemplateUeberServerApi,
   synchronisiereAlleQuellenApi,
   synchronisiereQuelleApi,
@@ -29,6 +33,7 @@ const PUBLIC_DNS = async () => [{ address: '185.199.108.133', family: 4 }];
 function erstelleInMemoryDb() {
   const sources = new Map();
   const templates = new Map();
+  const handoffs = new Map();
 
   return {
     schemaName: 'plugin_pdfme',
@@ -128,10 +133,60 @@ function erstelleInMemoryDb() {
       if (norm.startsWith('DELETE FROM catalog_sources WHERE id = $1')) {
         return { rows: [], rowCount: sources.delete(params[0]) ? 1 : 0 };
       }
+      if (norm.startsWith('DELETE FROM export_handoffs WHERE user_uuid = $1 AND expires_at <= $2')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('INSERT INTO export_handoffs')) {
+        const [id, user_uuid, template_id, source_module, file_name, inputsJson, expires_at] = params;
+        const row = {
+          id,
+          user_uuid,
+          template_id,
+          source_module,
+          file_name,
+          inputs_json: JSON.parse(inputsJson),
+          expires_at,
+          created_at: new Date().toISOString(),
+        };
+        handoffs.set(id, row);
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (norm.startsWith('SELECT') && norm.includes('FROM export_handoffs WHERE id = $1 AND user_uuid = $2 AND expires_at > $3')) {
+        const [id, userUuid, nowIso] = params;
+        const row = handoffs.get(id);
+        if (!row || row.user_uuid !== userUuid || new Date(row.expires_at).getTime() <= new Date(nowIso).getTime()) {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
       const passtWhere = (row, normSql, p) => {
+        if (normSql.includes("WHERE ((scope_type = 'user' AND owner_user_uuid = $1)")) {
+          let sichtbar = row.scope_type === 'user' && row.owner_user_uuid === p[0];
+          if (normSql.includes("scope_type = 'club' AND club_id = $2") && row.scope_type === 'club' && row.club_id === p[1] && row.team_id === null && row.published) {
+            sichtbar = true;
+          }
+          if (normSql.includes("scope_type = 'team' AND club_id = $2 AND team_id = $3") && row.scope_type === 'team' && row.club_id === p[1] && row.team_id === p[2] && row.published) {
+            sichtbar = true;
+          }
+          if (!sichtbar) return false;
+          const modMatch = normSql.match(/target_modules @> \$(\d+)::text\[\]/);
+          if (modMatch) {
+            const modArr = p[Number(modMatch[1]) - 1];
+            const mods = Array.isArray(row.target_modules) ? row.target_modules : [];
+            if (!modArr.every((m) => mods.includes(m))) return false;
+          }
+          const idMatch = normSql.match(/AND id = \$(\d+)/);
+          if (idMatch) return row.id === p[Number(idMatch[1]) - 1];
+          return true;
+        }
         if (normSql.includes('AND published = TRUE') && !row.published) return false;
         if (normSql.includes("scope_type = 'user' AND owner_user_uuid = $1")) {
           if (row.scope_type !== 'user' || row.owner_user_uuid !== p[0]) return false;
+          if (normSql.includes('AND id = $2')) return row.id === p[1];
+          return true;
+        }
+        if (normSql.includes("scope_type = 'club' AND club_id = $1 AND team_id IS NULL")) {
+          if (row.scope_type !== 'club' || row.club_id !== p[0] || row.team_id !== null) return false;
           if (normSql.includes('AND id = $2')) return row.id === p[1];
           return true;
         }
@@ -149,7 +204,7 @@ function erstelleInMemoryDb() {
         return { rows, rowCount: rows.length };
       }
       if (norm.startsWith('INSERT INTO team_templates') && norm.includes('catalog_source_id')) {
-        const [id, scope_type, owner_user_uuid, club_id, team_id, published, name, description, category, domain, tplJson, sampleJson, cs, ct, cv, userUuid] =
+        const [id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules, name, description, category, domain, tplJson, sampleJson, cs, ct, cv, userUuid] =
           params;
         const now = new Date().toISOString();
         const row = {
@@ -159,6 +214,7 @@ function erstelleInMemoryDb() {
           club_id,
           team_id,
           published: Boolean(published),
+          target_modules: [...target_modules],
           name,
           description,
           category,
@@ -178,7 +234,7 @@ function erstelleInMemoryDb() {
         return { rows: [{ ...row }], rowCount: 1 };
       }
       if (norm.startsWith('INSERT INTO team_templates')) {
-        const [id, scope_type, owner_user_uuid, club_id, team_id, published, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid] =
+        const [id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid] =
           params;
         const now = new Date().toISOString();
         const row = {
@@ -188,6 +244,7 @@ function erstelleInMemoryDb() {
           club_id,
           team_id,
           published: Boolean(published),
+          target_modules: [...target_modules],
           name,
           description,
           category,
@@ -207,12 +264,14 @@ function erstelleInMemoryDb() {
         return { rows: [{ ...row }], rowCount: 1 };
       }
       if (norm.startsWith('UPDATE team_templates SET name =')) {
-        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
-        const offset = istUser ? 2 : 3;
+        const einParamScope =
+          norm.includes("scope_type = 'user' AND owner_user_uuid = $1") ||
+          norm.includes("scope_type = 'club' AND club_id = $1 AND team_id IS NULL");
+        const offset = einParamScope ? 2 : 3;
         const id = params[offset - 1];
         const row = templates.get(id);
         if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
-        const [name, description, category, domain, tplJson, sampleJson, baseKey, published, userUuid, updatedAt] =
+        const [name, description, category, domain, tplJson, sampleJson, baseKey, published, target_modules, userUuid, updatedAt] =
           params.slice(offset);
         Object.assign(row, {
           name,
@@ -223,14 +282,17 @@ function erstelleInMemoryDb() {
           sample_data_json: JSON.parse(sampleJson),
           base_pdf_storage_key: baseKey,
           published: Boolean(published),
+          target_modules: [...target_modules],
           updated_by: userUuid,
           updated_at: updatedAt,
         });
         return { rows: [{ ...row }], rowCount: 1 };
       }
       if (norm.startsWith('DELETE FROM team_templates WHERE')) {
-        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
-        const id = params[istUser ? 1 : 2];
+        const einParamScope =
+          norm.includes("scope_type = 'user' AND owner_user_uuid = $1") ||
+          norm.includes("scope_type = 'club' AND club_id = $1 AND team_id IS NULL");
+        const id = params[einParamScope ? 1 : 2];
         const row = templates.get(id);
         if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
         templates.delete(id);
@@ -515,4 +577,50 @@ test('previewBackendAdapter liefert vollständigen System- und Team-Flow für di
     Buffer.from(previewRender.pdfBase64, 'base64').subarray(0, 5).toString('ascii'),
     '%PDF-'
   );
+
+  // Echte Club-Ebene & ebenenübergreifender Cross-Plugin Export (Option A & C)
+  const clubAdminFetch = store.erstelleApiFetch({
+    scope: 'club',
+    club,
+    team: null,
+    user: { ...user, uuid: 'user-coach-1' },
+    clubRolle: 'CLUB_ADMIN',
+    effektiveTeamRolle: null,
+  });
+  const clubListe = await ladeTeamTemplatesApi(clubAdminFetch);
+  assert.equal(clubListe.scopeType, 'club');
+  assert.equal(clubListe.templates.length, 2); // 1 freigegeben + 1 Entwurf
+
+  const coachTeamFetch = store.erstelleApiFetch({
+    scope: 'team',
+    club,
+    team,
+    user: { ...user, uuid: 'user-coach-1' },
+    clubRolle: 'CLUB_ADMIN',
+    effektiveTeamRolle: 'TEAM_ADMIN',
+  });
+  const exportPlaybook = await ladeExportTemplatesApi(coachTeamFetch, 'playbook');
+  assert.deepEqual(exportPlaybook.includedScopes, ['user', 'club', 'team']);
+  assert.ok(exportPlaybook.templates.length >= 3);
+
+  const clubPlaybookTpl = exportPlaybook.templates.find((t) => t.scopeType === 'club');
+  assert.ok(clubPlaybookTpl);
+
+  const exportPdf = await rendereExportTemplateApi(coachTeamFetch, clubPlaybookTpl.id, {
+    inputs: [{ playName: 'Mesh' }, { playName: 'Zone' }],
+    fileName: 'export-test',
+  });
+  assert.equal(exportPdf.pageCount, 2);
+  assert.equal(Buffer.from(exportPdf.pdfBase64, 'base64').subarray(0, 5).toString('ascii'), '%PDF-');
+
+  const hof = await erstelleExportHandoffApi(coachTeamFetch, {
+    templateId: clubPlaybookTpl.id,
+    sourceModule: 'playbook',
+    inputs: [{ playName: 'Y-Cross' }],
+    fileName: 'handoff-test',
+  });
+  const hofDetail = await ladeExportHandoffApi(coachTeamFetch, hof.handoffId);
+  assert.equal(hofDetail.handoff.sourceModule, 'playbook');
+  assert.equal(hofDetail.handoff.inputs[0].playName, 'Y-Cross');
+  assert.equal(hofDetail.template.id, clubPlaybookTpl.id);
 });

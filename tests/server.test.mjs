@@ -16,6 +16,7 @@ const CATALOG_REPO_DIR = path.join(ROOT_DIR, 'catalog-repo');
 function erstelleMockDb() {
   const sources = new Map();
   const templates = new Map();
+  const handoffs = new Map();
 
   return {
     schemaName: 'plugin_pdfme',
@@ -138,12 +139,84 @@ function erstelleMockDb() {
         return { rows: [], rowCount: ok ? 1 : 0 };
       }
 
-      // ---- team_templates (user & team Scope + published) ----
+      // ---- export_handoffs ----
+      if (norm.startsWith('DELETE FROM export_handoffs WHERE user_uuid = $1 AND expires_at <= $2')) {
+        const [userUuid, nowIso] = params;
+        const nowMs = new Date(nowIso).getTime();
+        let count = 0;
+        for (const [id, h] of handoffs.entries()) {
+          if (h.user_uuid === userUuid && new Date(h.expires_at).getTime() <= nowMs) {
+            handoffs.delete(id);
+            count += 1;
+          }
+        }
+        return { rows: [], rowCount: count };
+      }
+
+      if (norm.startsWith('INSERT INTO export_handoffs')) {
+        const [id, user_uuid, template_id, source_module, file_name, inputsJson, expires_at] = params;
+        const row = {
+          id,
+          user_uuid,
+          template_id,
+          source_module,
+          file_name,
+          inputs_json: JSON.parse(inputsJson),
+          expires_at,
+          created_at: new Date().toISOString(),
+        };
+        handoffs.set(id, row);
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+
+      if (norm.startsWith('SELECT') && norm.includes('FROM export_handoffs WHERE id = $1 AND user_uuid = $2 AND expires_at > $3')) {
+        const [id, userUuid, nowIso] = params;
+        const row = handoffs.get(id);
+        if (!row || row.user_uuid !== userUuid) return { rows: [], rowCount: 0 };
+        if (new Date(row.expires_at).getTime() <= new Date(nowIso).getTime()) {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+
+      // ---- team_templates (user, club & team Scope + published + target_modules + Cross-Scope Export) ----
       const passtWhere = (row, normSql, p) => {
+        // Ebenenübergreifende Export-Sichtbarkeit: ((scope_type = 'user' ...) OR ...)
+        if (normSql.includes("WHERE ((scope_type = 'user' AND owner_user_uuid = $1)")) {
+          let sichtbar = row.scope_type === 'user' && row.owner_user_uuid === p[0];
+          const hatClub = normSql.includes("scope_type = 'club' AND club_id = $2");
+          const hatTeam = normSql.includes("scope_type = 'team' AND club_id = $2 AND team_id = $3");
+          if (hatClub && row.scope_type === 'club' && row.club_id === p[1] && row.team_id === null && row.published) {
+            sichtbar = true;
+          }
+          if (hatTeam && row.scope_type === 'team' && row.club_id === p[1] && row.team_id === p[2] && row.published) {
+            sichtbar = true;
+          }
+          if (!sichtbar) return false;
+
+          const modMatch = normSql.match(/target_modules @> \$(\d+)::text\[\]/);
+          if (modMatch) {
+            const modArr = p[Number(modMatch[1]) - 1];
+            const mods = Array.isArray(row.target_modules) ? row.target_modules : [];
+            if (!modArr.every((m) => mods.includes(m))) return false;
+          }
+
+          const idMatch = normSql.match(/AND id = \$(\d+)/);
+          if (idMatch) {
+            return row.id === p[Number(idMatch[1]) - 1];
+          }
+          return true;
+        }
+
         const nurFreigegeben = normSql.includes('AND published = TRUE');
         if (nurFreigegeben && !row.published) return false;
         if (normSql.includes("scope_type = 'user' AND owner_user_uuid = $1")) {
           if (row.scope_type !== 'user' || row.owner_user_uuid !== p[0]) return false;
+          if (normSql.includes('AND id = $2')) return row.id === p[1];
+          return true;
+        }
+        if (normSql.includes("scope_type = 'club' AND club_id = $1 AND team_id IS NULL")) {
+          if (row.scope_type !== 'club' || row.club_id !== p[0] || row.team_id !== null) return false;
           if (normSql.includes('AND id = $2')) return row.id === p[1];
           return true;
         }
@@ -171,6 +244,7 @@ function erstelleMockDb() {
           club_id,
           team_id,
           published,
+          target_modules,
           name,
           description,
           category,
@@ -190,6 +264,7 @@ function erstelleMockDb() {
           club_id,
           team_id,
           published: Boolean(published),
+          target_modules: [...target_modules],
           name,
           description,
           category,
@@ -217,6 +292,7 @@ function erstelleMockDb() {
           club_id,
           team_id,
           published,
+          target_modules,
           name,
           description,
           category,
@@ -234,6 +310,7 @@ function erstelleMockDb() {
           club_id,
           team_id,
           published: Boolean(published),
+          target_modules: [...target_modules],
           name,
           description,
           category,
@@ -254,13 +331,26 @@ function erstelleMockDb() {
       }
 
       if (norm.startsWith('UPDATE team_templates SET name =')) {
-        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
-        const offset = istUser ? 2 : 3;
+        const einParamScope =
+          norm.includes("scope_type = 'user' AND owner_user_uuid = $1") ||
+          norm.includes("scope_type = 'club' AND club_id = $1 AND team_id IS NULL");
+        const offset = einParamScope ? 2 : 3;
         const id = params[offset - 1];
         const row = templates.get(id);
         if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
-        const [name, description, category, domain, tplJson, sampleJson, baseKey, published, userUuid, updatedAt] =
-          params.slice(offset);
+        const [
+          name,
+          description,
+          category,
+          domain,
+          tplJson,
+          sampleJson,
+          baseKey,
+          published,
+          target_modules,
+          userUuid,
+          updatedAt,
+        ] = params.slice(offset);
         Object.assign(row, {
           name,
           description,
@@ -270,6 +360,7 @@ function erstelleMockDb() {
           sample_data_json: JSON.parse(sampleJson),
           base_pdf_storage_key: baseKey,
           published: Boolean(published),
+          target_modules: [...target_modules],
           updated_by: userUuid,
           updated_at: updatedAt,
         });
@@ -277,8 +368,10 @@ function erstelleMockDb() {
       }
 
       if (norm.startsWith('DELETE FROM team_templates WHERE')) {
-        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
-        const id = params[istUser ? 1 : 2];
+        const einParamScope =
+          norm.includes("scope_type = 'user' AND owner_user_uuid = $1") ||
+          norm.includes("scope_type = 'club' AND club_id = $1 AND team_id IS NULL");
+        const id = params[einParamScope ? 1 : 2];
         const row = templates.get(id);
         if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
         templates.delete(id);
@@ -839,13 +932,312 @@ test('Issue #1: Persönlicher User-Scope (/me/*) bietet vollen Designer-/Katalog
   assert.equal(bobDelete.status, 404);
 });
 
-test('dist/server.js enthält eingebettete Migrationen 001 & 002 ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
+test('v0.4.0: Echte Club-Ebene, ebenenübergreifender Cross-Plugin-Export (Option A) und nutzergebundene Handoffs (Option C)', async () => {
+  const db = erstelleMockDb();
+  let aktuelleZeit = new Date('2026-12-10T10:00:00.000Z');
+  const plugin = erstellePdfmeBackendPlugin({
+    dnsLookup: PUBLIC_DNS,
+    now: () => aktuelleZeit,
+  });
+
+  const basisTpl = {
+    basePdf: { width: 210, height: 297, padding: [15, 15, 15, 15] },
+    schemas: [
+      [
+        {
+          name: 'playName',
+          type: 'text',
+          content: 'Standard-Spielzug',
+          position: { x: 20, y: 20 },
+          width: 140,
+          height: 12,
+        },
+        {
+          name: 'formationTag',
+          type: 'text',
+          content: '11 Personnel',
+          position: { x: 20, y: 40 },
+          width: 140,
+          height: 10,
+        },
+      ],
+    ],
+  };
+
+  const clubAdminCtx = erstelleKontext(db, {
+    team: null,
+    clubRolle: 'CLUB_ADMIN',
+    effektiveTeamRolle: null,
+    user: { ...erstelleKontext(db).user, uuid: 'u-club-admin', istSysadmin: false },
+  });
+  const teamAdminOhneClubAdminCtx = erstelleKontext(db, {
+    team: null,
+    clubRolle: 'CLUB_MEMBER',
+    effektiveTeamRolle: 'TEAM_ADMIN',
+    user: { ...erstelleKontext(db).user, uuid: 'u-team-admin', istSysadmin: false },
+  });
+  const memberTeamCtx = erstelleKontext(db, {
+    clubRolle: 'CLUB_MEMBER',
+    effektiveTeamRolle: 'MEMBER',
+    user: { ...erstelleKontext(db).user, uuid: 'u-member', istSysadmin: false },
+  });
+  const memberUserCtx = erstelleKontext(db, {
+    club: null,
+    team: null,
+    clubRolle: null,
+    effektiveTeamRolle: null,
+    user: { ...erstelleKontext(db).user, uuid: 'u-member', istSysadmin: false },
+  });
+
+  // 1. Echte Club-Ebene: TEAM_ADMIN ohne CLUB_ADMIN darf keine Vereins-Vorlagen anlegen (403)
+  const verbotenClubCreate = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates',
+      scope: 'club',
+      params: {},
+      query: {},
+      body: { name: 'Verboten', category: 'playbook', templateJson: basisTpl, targetModules: ['playbook'] },
+    },
+    teamAdminOhneClubAdminCtx
+  );
+  assert.equal(verbotenClubCreate.status, 403);
+
+  // 2. CLUB_ADMIN legt Vereins-Vorlage für Modul "playbook" an (startet als Entwurf: published = false)
+  const clubCreate = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates',
+      scope: 'club',
+      params: {},
+      query: {},
+      body: {
+        name: 'Vereins-Playbook',
+        category: 'playbook',
+        templateJson: basisTpl,
+        targetModules: ['playbook'],
+      },
+    },
+    clubAdminCtx
+  );
+  assert.equal(clubCreate.status, 201);
+  assert.equal(clubCreate.body.template.scopeType, 'club');
+  assert.equal(clubCreate.body.template.teamId, null);
+  assert.equal(clubCreate.body.template.published, false);
+  assert.deepEqual(clubCreate.body.template.targetModules, ['playbook']);
+  const clubTplId = clubCreate.body.template.id;
+
+  // 3. Team-Admin legt Team-Vorlage für "playbook" (freigegeben) und eine Entwurfs-Vorlage an
+  const teamPubCreate = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates',
+      scope: 'team',
+      params: {},
+      query: {},
+      body: {
+        name: 'Team-Playbook Freigegeben',
+        category: 'playbook',
+        templateJson: basisTpl,
+        targetModules: ['playbook', 'roster'],
+        published: true,
+      },
+    },
+    erstelleKontext(db)
+  );
+  assert.equal(teamPubCreate.status, 201);
+  const teamPubId = teamPubCreate.body.template.id;
+
+  await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates',
+      scope: 'team',
+      params: {},
+      query: {},
+      body: {
+        name: 'Team-Playbook Entwurf',
+        category: 'playbook',
+        templateJson: basisTpl,
+        targetModules: ['playbook'],
+      },
+    },
+    erstelleKontext(db)
+  );
+
+  // 4. Member legt eigenes persönliches Template für "playbook" an
+  const userOwnCreate = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates',
+      scope: 'user',
+      params: {},
+      query: {},
+      body: {
+        name: 'Mein Playbook',
+        category: 'playbook',
+        templateJson: basisTpl,
+        targetModules: ['playbook'],
+      },
+    },
+    memberUserCtx
+  );
+  assert.equal(userOwnCreate.status, 201);
+  const userTplId = userOwnCreate.body.template.id;
+
+  // 5. Ebenenübergreifende Export-Liste für Modul "playbook" (bevor Club-Vorlage freigegeben ist):
+  // Member sieht eigenes (user) + freigegebenes Team-Template = 2 (Club-Entwurf & Team-Entwurf bleiben verborgen!)
+  const exportVorFreigabe = await plugin.handleRequest(
+    {
+      method: 'GET',
+      path: '/export/templates',
+      scope: 'team',
+      params: {},
+      query: { module: 'playbook' },
+      body: {},
+    },
+    memberTeamCtx
+  );
+  assert.equal(exportVorFreigabe.status, 200);
+  assert.deepEqual(exportVorFreigabe.body.includedScopes, ['user', 'club', 'team']);
+  assert.equal(exportVorFreigabe.body.templates.length, 2);
+  assert.ok(exportVorFreigabe.body.templates.every((t) => t.fields.length === 2));
+
+  // Nach Club-Freigabe sieht Member alle 3 Ebenen (user + club + team)!
+  await plugin.handleRequest(
+    {
+      method: 'PATCH',
+      path: `/templates/${clubTplId}`,
+      scope: 'club',
+      params: {},
+      query: {},
+      body: { published: true },
+    },
+    clubAdminCtx
+  );
+  const exportNachFreigabe = await plugin.handleRequest(
+    {
+      method: 'GET',
+      path: '/export/templates',
+      scope: 'team',
+      params: {},
+      query: { module: 'playbook' },
+      body: {},
+    },
+    memberTeamCtx
+  );
+  assert.equal(exportNachFreigabe.status, 200);
+  assert.equal(exportNachFreigabe.body.templates.length, 3);
+  const scopes = new Set(exportNachFreigabe.body.templates.map((t) => t.scopeType));
+  assert.deepEqual([...scopes].sort(), ['club', 'team', 'user']);
+
+  // Modul-Filter "roster" liefert nur das Team-Template (1 Treffer)
+  const exportRoster = await plugin.handleRequest(
+    {
+      method: 'GET',
+      path: '/export/templates',
+      scope: 'team',
+      params: {},
+      query: { module: 'roster' },
+      body: {},
+    },
+    memberTeamCtx
+  );
+  assert.equal(exportRoster.status, 200);
+  assert.equal(exportRoster.body.templates.length, 1);
+  assert.equal(exportRoster.body.templates[0].id, teamPubId);
+
+  // 6. Option A: Direkt-PDF-Render über Club-Template mit 2 Spielzügen (Mehrseiten-PDF + Standardwert-Fallback)
+  const direktPdf = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: `/export/templates/${clubTplId}/render`,
+      scope: 'team',
+      params: {},
+      query: {},
+      body: {
+        fileName: 'Playbook 2026',
+        inputs: [
+          { playName: 'Mesh Concept', unbekanntesFeld: 'wird ignoriert' },
+          { playName: 'Inside Zone', formationTag: 'Pistol' },
+        ],
+      },
+    },
+    memberTeamCtx
+  );
+  assert.equal(direktPdf.status, 200);
+  assert.equal(direktPdf.body.pageCount, 2);
+  assert.equal(direktPdf.body.scopeType, 'club');
+  assert.equal(
+    Buffer.from(direktPdf.body.pdfBase64, 'base64').subarray(0, 5).toString('ascii'),
+    '%PDF-'
+  );
+
+  // 7. Option C: Export-Handoff anlegen, abrufen, Nutzerbindung & TTL & Rückzug prüfen
+  const handoffCreate = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/export/handoffs',
+      scope: 'team',
+      params: {},
+      query: {},
+      body: {
+        templateId: clubTplId,
+        sourceModule: 'playbook',
+        fileName: 'Offense-Export',
+        inputs: [{ playName: 'Trips Mesh' }],
+      },
+    },
+    memberTeamCtx
+  );
+  assert.equal(handoffCreate.status, 201);
+  const handoffId = handoffCreate.body.handoffId;
+  assert.match(handoffId, /^hof-/);
+  assert.equal(handoffCreate.body.openQuery, `?handoff=${handoffId}`);
+
+  // Besitzer lädt Handoff (fehlende formationTag wurde automatisch aus Template-Default aufgefüllt)
+  const handoffLoad = await plugin.handleRequest(
+    { method: 'GET', path: `/export/handoffs/${handoffId}`, scope: 'team', params: {}, query: {}, body: {} },
+    memberTeamCtx
+  );
+  assert.equal(handoffLoad.status, 200);
+  assert.equal(handoffLoad.body.handoff.inputs[0].playName, 'Trips Mesh');
+  assert.equal(handoffLoad.body.handoff.inputs[0].formationTag, '11 Personnel');
+  assert.equal(handoffLoad.body.template.id, clubTplId);
+
+  // Fremder Nutzer darf Handoff nicht abrufen (404)
+  const fremdHandoff = await plugin.handleRequest(
+    { method: 'GET', path: `/export/handoffs/${handoffId}`, scope: 'team', params: {}, query: {}, body: {} },
+    erstelleKontext(db, { user: { ...erstelleKontext(db).user, uuid: 'u-fremd', istSysadmin: false } })
+  );
+  assert.equal(fremdHandoff.status, 404);
+
+  // Nach 31 Minuten ist Handoff abgelaufen (404)
+  aktuelleZeit = new Date('2026-12-10T10:31:00.000Z');
+  const abgelaufenHandoff = await plugin.handleRequest(
+    { method: 'GET', path: `/export/handoffs/${handoffId}`, scope: 'team', params: {}, query: {}, body: {} },
+    memberTeamCtx
+  );
+  assert.equal(abgelaufenHandoff.status, 404);
+
+  // Persönliches Template über /teams/:id/export/templates/:userTplId/render erreichbar für den Besitzer
+  const ownViaTeamExport = await plugin.handleRequest(
+    { method: 'POST', path: `/export/templates/${userTplId}/render`, scope: 'team', params: {}, query: {}, body: {} },
+    memberTeamCtx
+  );
+  assert.equal(ownViaTeamExport.status, 200);
+  assert.equal(ownViaTeamExport.body.scopeType, 'user');
+});
+
+test('dist/server.js enthält eingebettete Migrationen 001, 002 & 003 ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
   const serverBundle = await fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8');
   assert.doesNotMatch(serverBundle, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS catalog_sources/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS team_templates/);
   assert.match(serverBundle, /owner_user_uuid/);
   assert.match(serverBundle, /chk_team_templates_scope_target/);
+  assert.match(serverBundle, /target_modules/);
+  assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS export_handoffs/);
   assert.match(serverBundle, /\bbackendPlugin\b/);
   assert.equal(
     crypto.createHash('sha256').update(serverBundle).digest('hex').length,

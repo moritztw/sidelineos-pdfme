@@ -9,27 +9,67 @@ import { PdfmeFormView } from './PdfmeFormView.tsx';
 import { TeamTemplatesPanel } from './TeamTemplatesPanel.tsx';
 import {
   KATEGORIE_LABELS,
+  SCOPE_LABELS,
   formatiereZeitpunkt,
+  ladeExportHandoffApi,
   ladeTeamTemplatesApi,
+  type ExportHandoffDetailDto,
   type TeamTemplateDto,
+  type TemplateScopeTypDto,
 } from './pdfmeApi.ts';
+
+const HANDOFF_ID_REGEX = /^hof-[a-f0-9-]{36}$/;
+
+function leseHandoffIdAusUrl(activeView?: string): string | null {
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const kandidat = params.get('handoff')?.trim();
+    if (kandidat && HANDOFF_ID_REGEX.test(kandidat)) {
+      return kandidat;
+    }
+  }
+  if (activeView) {
+    const match = activeView.match(/(?:^|[?&])handoff=(hof-[a-f0-9-]{36})/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+export interface PdfmeAppViewProps extends PluginAnsichtProps {
+  /** Optionale Handoff-ID für direkte Übergabe (z. B. lokale Vorschau / eingebetteter Aufruf). */
+  initialHandoffId?: string | null;
+  onHandoffClosed?: () => void;
+}
 
 /**
  * Rollen- und Scope-bewusste HauptAnsicht (`surface: "app"`, SidelineOS-Core dev #31):
  * - Persönlicher Bereich (`user:<id>`): Voller Zugriff auf Dokumenten-Erstellung, Designer & Katalog.
- * - Team-/Vereins-Bereich (`team:<id>` / `club:<id>`):
- *   - TEAM_ADMIN / CLUB_ADMIN / Sysadmin: Dokumenten-Erstellung + Template-Designer & Freigaben.
- *   - Reguläre Team-Mitglieder (MEMBER / STAFF): Ausschließlich Ausfüll-/Export-Modus für freigegebene Vorlagen.
+ * - Vereins-Bereich (`club:<id>`): CLUB_ADMIN/Sysadmin mit Designer & Freigabe; CLUB_MEMBER nur Ausfüll-Modus.
+ * - Team-Bereich (`team:<id>`): TEAM_ADMIN/CLUB_ADMIN/Sysadmin mit Designer & Freigabe; MEMBER/STAFF nur Ausfüll-Modus.
+ * - Option C Export-Handoff (`?handoff=hof-...`): Lädt vorausgefüllte Modul-Daten direkt in `PdfmeFormView`.
  */
-export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
-  const istUserScope =
-    ctx.activeScope?.type === 'user' || (!ctx.club && !ctx.team);
+export function PdfmeAppView({
+  ctx,
+  initialHandoffId,
+  onHandoffClosed,
+}: PdfmeAppViewProps) {
+  const scopeMode: TemplateScopeTypDto =
+    ctx.activeScope?.type === 'user' || (!ctx.club && !ctx.team)
+      ? 'user'
+      : ctx.activeScope?.type === 'club' || (Boolean(ctx.club) && !ctx.team)
+        ? 'club'
+        : 'team';
+
+  const istUserScope = scopeMode === 'user';
+  const istClubScope = scopeMode === 'club';
 
   const darfDesignen =
     istUserScope ||
-    ctx.effektiveTeamRolle === 'TEAM_ADMIN' ||
-    ctx.clubRolle === 'CLUB_ADMIN' ||
-    Boolean(ctx.user?.istSysadmin);
+    (istClubScope
+      ? ctx.clubRolle === 'CLUB_ADMIN' || Boolean(ctx.user?.istSysadmin)
+      : ctx.effektiveTeamRolle === 'TEAM_ADMIN' ||
+        ctx.clubRolle === 'CLUB_ADMIN' ||
+        Boolean(ctx.user?.istSysadmin));
 
   const [modus, setModus] = useState<'ausfuellen' | 'designer'>('ausfuellen');
   const [templates, setTemplates] = useState<TeamTemplateDto[]>([]);
@@ -38,6 +78,10 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
   const [suchbegriff, setSuchbegriff] = useState('');
   const [kategorieFilter, setKategorieFilter] = useState<'alle' | KatalogKategorie>('alle');
   const [gewaehltesTemplate, setGewaehltesTemplate] = useState<TeamTemplateDto | null>(null);
+  const [aktiverHandoff, setAktiverHandoff] = useState<ExportHandoffDetailDto['handoff'] | null>(
+    null
+  );
+  const [laedtHandoff, setLaedtHandoff] = useState(false);
 
   // Wenn Rolle keinen Designer erlaubt, strikt im Ausfüll-Modus bleiben
   useEffect(() => {
@@ -46,11 +90,47 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
     }
   }, [darfDesignen, modus]);
 
-  const teamIdFuerQuery =
-    !istUserScope && ctx.activeScope?.type === 'club' ? ctx.team?.id : undefined;
+  const erkannteHandoffId = initialHandoffId ?? leseHandoffIdAusUrl(ctx.activeView);
+
+  // Option C: Vorgefüllten Export-Auftrag aus anderem SidelineOS-Modul automatisch laden
+  useEffect(() => {
+    if (!erkannteHandoffId) return;
+    let abgebrochen = false;
+    setLaedtHandoff(true);
+    setFehler(null);
+    setModus('ausfuellen');
+
+    void ladeExportHandoffApi(ctx.apiFetch, erkannteHandoffId)
+      .then((detail) => {
+        if (abgebrochen) return;
+        setAktiverHandoff(detail.handoff);
+        setGewaehltesTemplate(detail.template);
+      })
+      .catch((err) => {
+        if (abgebrochen) return;
+        setAktiverHandoff(null);
+        setFehler(
+          err instanceof Error
+            ? err.message
+            : 'Die übergebene Export-Vorlage konnte nicht geladen werden.'
+        );
+      })
+      .finally(() => {
+        if (!abgebrochen) setLaedtHandoff(false);
+      });
+
+    return () => {
+      abgebrochen = true;
+    };
+  }, [ctx.apiFetch, erkannteHandoffId]);
 
   const ladeVerfuegbareVorlagen = useCallback(async () => {
-    if (!istUserScope && !ctx.team) {
+    if (scopeMode === 'team' && !ctx.team) {
+      setTemplates([]);
+      setLaedt(false);
+      return;
+    }
+    if (scopeMode === 'club' && !ctx.club) {
       setTemplates([]);
       setLaedt(false);
       return;
@@ -58,26 +138,44 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
     setLaedt(true);
     setFehler(null);
     try {
-      const daten = await ladeTeamTemplatesApi(ctx.apiFetch, teamIdFuerQuery);
+      const daten = await ladeTeamTemplatesApi(ctx.apiFetch);
       setTemplates(daten.templates);
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Vorlagen konnten nicht geladen werden.');
     } finally {
       setLaedt(false);
     }
-  }, [ctx.apiFetch, ctx.team, istUserScope, teamIdFuerQuery]);
+  }, [ctx.apiFetch, ctx.club, ctx.team, scopeMode]);
 
-  // Bei Scope- oder Team-Wechsel Auswahl zurücksetzen und neu laden
+  // Bei Scope-, Club- oder Team-Wechsel Auswahl zurücksetzen und neu laden (sofern kein aktiver Handoff)
   const scopeSchluessel = istUserScope
     ? `user:${ctx.user.uuid}`
-    : `team:${ctx.club?.id ?? ''}:${ctx.team?.id ?? ''}`;
+    : istClubScope
+      ? `club:${ctx.club?.id ?? ''}`
+      : `team:${ctx.club?.id ?? ''}:${ctx.team?.id ?? ''}`;
 
   useEffect(() => {
-    setGewaehltesTemplate(null);
+    if (!erkannteHandoffId) {
+      setGewaehltesTemplate(null);
+      setAktiverHandoff(null);
+    }
     if (modus === 'ausfuellen') {
       void ladeVerfuegbareVorlagen();
     }
-  }, [scopeSchluessel, modus, ladeVerfuegbareVorlagen]);
+  }, [scopeSchluessel, modus, erkannteHandoffId, ladeVerfuegbareVorlagen]);
+
+  const schliesseAuswahl = () => {
+    setGewaehltesTemplate(null);
+    setAktiverHandoff(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('handoff')) {
+        url.searchParams.delete('handoff');
+        window.history.replaceState({}, '', url.toString());
+      }
+    }
+    onHandoffClosed?.();
+  };
 
   const gefilterteVorlagen = useMemo(() => {
     const q = suchbegriff.trim().toLowerCase();
@@ -87,6 +185,7 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
       return (
         t.name.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
+        t.targetModules.some((m) => m.toLowerCase().includes(q)) ||
         KATEGORIE_LABELS[t.category].toLowerCase().includes(q)
       );
     });
@@ -94,14 +193,16 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
 
   const kontextTitel = istUserScope
     ? 'Persönlicher Bereich'
-    : ctx.team?.name ?? ctx.club?.name ?? 'Team';
+    : istClubScope
+      ? ctx.club?.name ?? 'Verein'
+      : ctx.team?.name ?? ctx.club?.name ?? 'Team';
 
-  if (!istUserScope && !ctx.team) {
+  if (scopeMode === 'team' && !ctx.team) {
     return (
       <section className="sideline-pdfme-root rounded-xl border border-sl-border bg-sl-surface p-6">
         <h1 className="text-lg font-semibold text-sl-heading">PDF-Dokumente</h1>
         <p className="mt-2 text-sm text-sl-muted">
-          Bitte wähle im oberen Kontext-Wechsler ein Team oder deinen persönlichen Bereich aus.
+          Bitte wähle im oberen Kontext-Wechsler ein Team, einen Verein oder deinen persönlichen Bereich aus.
         </p>
       </section>
     );
@@ -116,7 +217,7 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
             <button
               type="button"
               onClick={() => {
-                setGewaehltesTemplate(null);
+                schliesseAuswahl();
                 setModus('ausfuellen');
               }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -131,7 +232,7 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
             <button
               type="button"
               onClick={() => {
-                setGewaehltesTemplate(null);
+                schliesseAuswahl();
                 setModus('designer');
               }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -141,42 +242,53 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
               }`}
             >
               <PencilRuler className="h-3.5 w-3.5" />
-              {istUserScope ? 'Meine Vorlagen & Designer' : 'Template-Designer & Katalog'}
+              {istUserScope
+                ? 'Meine Vorlagen & Designer'
+                : istClubScope
+                  ? 'Vereins-Vorlagen & Designer'
+                  : 'Template-Designer & Katalog'}
             </button>
           </div>
 
           <span className="text-xs text-sl-muted">
             {istUserScope
               ? 'Persönlicher Bereich · Voller Designer- & Export-Zugriff'
-              : `${kontextTitel} · Admin-Zugriff (Entwürfe vor Freigabe nur für Admins sichtbar)`}
+              : istClubScope
+                ? `${kontextTitel} · Vereins-Admin (Entwürfe vor Freigabe nur für Vereins-Admins sichtbar)`
+                : `${kontextTitel} · Admin-Zugriff (Entwürfe vor Freigabe nur für Admins sichtbar)`}
           </span>
         </div>
       )}
 
-      {/* MODUS A: Template-Designer & Katalog (nur user-Scope oder TEAM_ADMIN/CLUB_ADMIN) */}
-      {modus === 'designer' && darfDesignen ? (
+      {laedtHandoff ? (
+        <div className="rounded-xl border border-sl-border bg-sl-surface px-6 py-10 text-center text-sm text-sl-muted">
+          Vorausgefüllte Export-Daten werden geladen…
+        </div>
+      ) : modus === 'designer' && darfDesignen ? (
+        /* MODUS A: Template-Designer & Katalog */
         <TeamTemplatesPanel
           panelId="pdfme-templates"
           target="club"
           club={ctx.club}
-          team={ctx.team}
+          team={istClubScope ? null : ctx.team}
           user={ctx.user}
           locale={ctx.locale}
           apiFetch={ctx.apiFetch}
           onContextRefresh={async () => {}}
-          scopeMode={istUserScope ? 'user' : 'team'}
+          scopeMode={scopeMode}
           onOpenFillMode={(tpl) => {
+            setAktiverHandoff(null);
             setGewaehltesTemplate(tpl);
             setModus('ausfuellen');
           }}
         />
       ) : gewaehltesTemplate ? (
-        /* MODUS B1: Aktives Formular im Ausfüll-/Export-Modus */
+        /* MODUS B1: Aktives Formular im Ausfüll-/Export-Modus (oder Option-C-Handoff) */
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-sl-border pb-3">
             <button
               type="button"
-              onClick={() => setGewaehltesTemplate(null)}
+              onClick={schliesseAuswahl}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-surface px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
@@ -184,15 +296,27 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
             </button>
 
             <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
+              <span>{SCOPE_LABELS[gewaehltesTemplate.scopeType]}</span>
+              <span aria-hidden="true">·</span>
               <span>{KATEGORIE_LABELS[gewaehltesTemplate.category]}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 Stand {formatiereZeitpunkt(gewaehltesTemplate.updatedAt)}
               </span>
+              {aktiverHandoff && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-sl-primary">
+                    Quelle: {aktiverHandoff.sourceModule}
+                  </span>
+                </>
+              )}
               {!istUserScope && !gewaehltesTemplate.published && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-sl-warning-text">Entwurf (noch nicht fürs Team freigegeben)</span>
+                  <span className="text-sl-warning-text">
+                    Entwurf (noch nicht freigegeben)
+                  </span>
                 </>
               )}
             </div>
@@ -203,6 +327,9 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
             templateName={gewaehltesTemplate.name}
             templateJson={gewaehltesTemplate.templateJson}
             sampleData={gewaehltesTemplate.sampleData}
+            initialInputs={aktiverHandoff?.inputs}
+            initialFileName={aktiverHandoff?.fileName ?? null}
+            sourceModuleLabel={aktiverHandoff?.sourceModule ?? null}
             locale={ctx.locale}
             kontextLabel={kontextTitel}
           />
@@ -218,7 +345,9 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
               <p className="text-sm text-sl-muted">
                 {istUserScope
                   ? 'Wähle eine deiner persönlichen Vorlagen aus, trage deine Daten ein und exportiere das fertige PDF.'
-                  : 'Wähle eine freigegebene Team-Vorlage aus, fülle die Felder aus und lade dein fertiges PDF herunter.'}
+                  : istClubScope
+                    ? 'Wähle eine freigegebene Vereins-Vorlage aus, fülle die Felder aus und lade dein fertiges PDF herunter.'
+                    : 'Wähle eine freigegebene Team-Vorlage aus, fülle die Felder aus und lade dein fertiges PDF herunter.'}
               </p>
             </div>
 
@@ -229,7 +358,7 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
                   type="search"
                   value={suchbegriff}
                   onChange={(e) => setSuchbegriff(e.target.value)}
-                  placeholder="Vorlagen filtern…"
+                  placeholder="Vorlagen oder Modul filtern…"
                   className="w-full rounded-lg border border-sl-border bg-sl-surface py-1.5 pl-9 pr-3 text-xs text-sl-primary"
                 />
               </div>
@@ -295,7 +424,9 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
                   {templates.length === 0
                     ? darfDesignen
                       ? 'Wechsle in den Template-Designer, um eine eigene Vorlage anzulegen, aus dem Katalog zu importieren oder bestehende Entwürfe freizugeben.'
-                      : 'Sobald ein Team-Admin eine Vorlage für das Team freigibt, erscheint sie hier zum Ausfüllen.'
+                      : istClubScope
+                        ? 'Sobald ein Vereins-Admin eine Vorlage für den Verein freigibt, erscheint sie hier zum Ausfüllen.'
+                        : 'Sobald ein Team-Admin eine Vorlage für das Team freigibt, erscheint sie hier zum Ausfüllen.'
                     : 'Filter oder Suchbegriff anpassen, um alle verfügbaren Vorlagen zu sehen.'}
                 </p>
                 {templates.length === 0 && darfDesignen && (
@@ -322,7 +453,10 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
                         <div className="flex flex-wrap items-baseline gap-2">
                           <button
                             type="button"
-                            onClick={() => setGewaehltesTemplate(tpl)}
+                            onClick={() => {
+                              setAktiverHandoff(null);
+                              setGewaehltesTemplate(tpl);
+                            }}
                             className="text-left font-medium text-sl-heading hover:text-sl-accent transition-colors"
                           >
                             {tpl.name}
@@ -342,6 +476,14 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
                           <span>{KATEGORIE_LABELS[tpl.category]}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">{feldZahl} Felder</span>
+                          {tpl.targetModules.length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-sl-primary">
+                                Export-Module: {tpl.targetModules.join(', ')}
+                              </span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
                             Stand {formatiereZeitpunkt(tpl.updatedAt)}
@@ -352,7 +494,10 @@ export function PdfmeAppView({ ctx }: PluginAnsichtProps) {
                       <div className="shrink-0">
                         <button
                           type="button"
-                          onClick={() => setGewaehltesTemplate(tpl)}
+                          onClick={() => {
+                            setAktiverHandoff(null);
+                            setGewaehltesTemplate(tpl);
+                          }}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3.5 py-2 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover whitespace-nowrap shrink-0"
                         >
                           <FileText className="h-3.5 w-3.5" />

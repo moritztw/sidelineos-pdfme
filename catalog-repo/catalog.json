@@ -22,7 +22,8 @@
         "seasonDate",
         "teamSummary",
         "rosterTable"
-      ]
+      ],
+      "targetModules": ["roster"]
     },
     {
       "id": "gameday-sheet",
@@ -47,7 +48,8 @@
         "checkMedical",
         "checkEquipment",
         "notes"
-      ]
+      ],
+      "targetModules": ["attendance", "gameday"]
     },
     {
       "id": "playbook-page",
@@ -68,7 +70,8 @@
         "formationTag",
         "diagramCaption",
         "coachingPoints"
-      ]
+      ],
+      "targetModules": ["playbook"]
     }
   ]
 }

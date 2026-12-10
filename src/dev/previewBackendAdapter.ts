@@ -16,6 +16,8 @@ import playbookTemplate from '../../catalog-repo/templates/playbook-page/templat
 import playbookSample from '../../catalog-repo/templates/playbook-page/sample-data.json';
 import {
   GUELTIGE_KATALOG_KATEGORIEN,
+  bereinigeTargetModules,
+  istGueltigeModulId,
   validierePdfmeTemplateJson,
   type KatalogDokument,
   type KatalogKategorie,
@@ -24,13 +26,16 @@ import {
   PDFME_SCHEMA_PLUGINS,
   baueSicherenPdfDateinamen,
   erstelleVorschauInputs,
-  normalisiereInputDatensatz,
+  extrahiereTemplateFelder,
+  fuelleInputDatensatzMitDefaults,
 } from '../shared/pdfmePlugins.ts';
 import type {
   ApiFetchFn,
+  ExportHandoffDetailDto,
   KatalogQuelleDto,
   KatalogTemplateDto,
   TeamTemplateDto,
+  TemplateScopeTypDto,
 } from '../client/pdfmeApi.ts';
 
 const STARTER_KATALOG_URL =
@@ -57,6 +62,8 @@ const STARTER_ASSETS: Record<
 interface QuelleEintrag extends KatalogQuelleDto {
   catalog: KatalogDokument | null;
 }
+
+type HandoffEintrag = ExportHandoffDetailDto['handoff'];
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -93,9 +100,20 @@ function pruefeHttpsUrlBrowser(raw: string): string {
   return url.toString();
 }
 
+function erzeugeUuidV4Like(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 /**
  * Browser-seitiger In-Memory-Backend-Adapter ausschließlich für die lokale AI-Studio-Vorschau (App.tsx).
- * Spiegelt den exakten Multi-Scope-Vertrag (user / team / club / system) aus src/server.ts wider.
+ * Spiegelt den exakten Multi-Scope-Vertrag (user / club / team / system + Cross-Plugin Export-API) aus src/server.ts wider.
  */
 export function erstelleVorschauBackendStore() {
   const jetzt = new Date().toISOString();
@@ -126,8 +144,9 @@ export function erstelleVorschauBackendStore() {
       clubId: null,
       teamId: null,
       published: true,
+      targetModules: ['playbook'],
       name: 'Mein persönliches Playbook-Blatt',
-      description: 'Private Vorlage im persönlichen Bereich (nur für dich sichtbar).',
+      description: 'Private Vorlage im persönlichen Bereich — im Playbook-Export nur für dich sichtbar.',
       category: 'playbook',
       domain: 'playbook',
       templateJson: structuredClone(STARTER_ASSETS['playbook-page'].template),
@@ -144,14 +163,65 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
+      id: 'tpl-demo-club-playbook',
+      scopeType: 'club',
+      ownerUserUuid: null,
+      clubId: 'club-lions',
+      teamId: null,
+      published: true,
+      targetModules: ['playbook'],
+      name: 'Lions Vereins-Playbook (Offiziell)',
+      description: 'Vereinsweit freigegebene Vorlage — für alle Teams im Playbook-Export verfügbar.',
+      category: 'playbook',
+      domain: 'playbook',
+      templateJson: structuredClone(STARTER_ASSETS['playbook-page'].template),
+      sampleData: structuredClone(STARTER_ASSETS['playbook-page'].sampleData),
+      basePdfStorageKey: null,
+      catalogSourceId: 'official',
+      catalogTemplateId: 'playbook-page',
+      catalogVersion: '1.0.0',
+      catalogLatestVersion: '1.0.0',
+      updateVerfuegbar: false,
+      createdBy: 'user-coach-1',
+      updatedBy: 'user-coach-1',
+      createdAt: jetzt,
+      updatedAt: jetzt,
+    },
+    {
+      id: 'tpl-demo-club-draft',
+      scopeType: 'club',
+      ownerUserUuid: null,
+      clubId: 'club-lions',
+      teamId: null,
+      published: false,
+      targetModules: ['roster', 'attendance'],
+      name: 'Vereins-Kaderbogen (Entwurf)',
+      description: 'Vereins-Entwurf — erst nach Freigabe durch Vereins-Admins für Mitglieder & Export sichtbar.',
+      category: 'roster',
+      domain: 'core',
+      templateJson: structuredClone(STARTER_ASSETS['roster-default'].template),
+      sampleData: structuredClone(STARTER_ASSETS['roster-default'].sampleData),
+      basePdfStorageKey: null,
+      catalogSourceId: 'official',
+      catalogTemplateId: 'roster-default',
+      catalogVersion: '1.0.0',
+      catalogLatestVersion: '1.0.0',
+      updateVerfuegbar: false,
+      createdBy: 'user-coach-1',
+      updatedBy: 'user-coach-1',
+      createdAt: jetzt,
+      updatedAt: jetzt,
+    },
+    {
       id: 'tpl-demo-seniors-roster',
       scopeType: 'team',
       ownerUserUuid: null,
       clubId: 'club-lions',
       teamId: 'team-seniors',
       published: true,
+      targetModules: ['roster', 'playbook'],
       name: 'Kaderliste Seniors (Saison 2026)',
-      description: 'Freigegebene Team-Vorlage — für alle Team-Mitglieder im Ausfüll-Modus nutzbar.',
+      description: 'Freigegebene Team-Vorlage — im Team-Ausfüllmodus sowie für Kader/Playbook-Export nutzbar.',
       category: 'roster',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['roster-default'].template),
@@ -174,8 +244,9 @@ export function erstelleVorschauBackendStore() {
       clubId: 'club-lions',
       teamId: 'team-seniors',
       published: false,
+      targetModules: ['attendance', 'gameday'],
       name: 'Spieltags-Checkliste (Entwurf)',
-      description: 'Noch nicht freigegeben — erst nach Freigabe für Team-Mitglieder sichtbar.',
+      description: 'Noch nicht freigegeben — erst nach Freigabe für Team-Mitglieder und Exporte sichtbar.',
       category: 'gameday',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['gameday-sheet'].template),
@@ -198,6 +269,7 @@ export function erstelleVorschauBackendStore() {
       clubId: 'club-lions',
       teamId: 'team-u19-2025',
       published: true,
+      targetModules: ['gameday'],
       name: 'U19 Spieltagsbogen 2025',
       description: 'Archivierte Vorlage der vergangenen Saison (schreibgeschützt).',
       category: 'gameday',
@@ -216,6 +288,8 @@ export function erstelleVorschauBackendStore() {
       updatedAt: '2025-09-14T11:30:00.000Z',
     },
   ];
+
+  const handoffs: HandoffEintrag[] = [];
 
   const zuQuelleDto = (q: QuelleEintrag): KatalogQuelleDto => ({
     id: q.id,
@@ -262,7 +336,7 @@ export function erstelleVorschauBackendStore() {
           typeof init.body === 'string' && init.body.trim() ? JSON.parse(init.body) : {};
 
         // -------------------------------------------------------------------
-        // System-Scope
+        // 1. System-Scope
         // -------------------------------------------------------------------
         if (kontext.scope === 'system') {
           if (!kontext.user.istSysadmin) {
@@ -392,25 +466,245 @@ export function erstelleVorschauBackendStore() {
         }
 
         // -------------------------------------------------------------------
-        // User-Scope oder Team-/Club-Scope
+        // 2. Cross-Plugin Export-API (ebenenübergreifend: user + club + team)
+        // -------------------------------------------------------------------
+        const istExportSichtbar = (t: TeamTemplateDto): boolean => {
+          if (t.scopeType === 'user') {
+            return t.ownerUserUuid === kontext.user.uuid;
+          }
+          if (t.scopeType === 'club') {
+            return Boolean(kontext.club && t.clubId === kontext.club.id && t.published);
+          }
+          return Boolean(
+            kontext.club &&
+              kontext.team &&
+              t.clubId === kontext.club.id &&
+              t.teamId === kontext.team.id &&
+              t.published
+          );
+        };
+
+        if (pfad === '/export/templates' || pfad.startsWith('/export/')) {
+          if (method === 'GET' && pfad === '/export/templates') {
+            const rawModul = query.get('module')?.trim().toLowerCase() ?? '';
+            if (rawModul && !istGueltigeModulId(rawModul)) {
+              return jsonResponse({ fehler: `Ungültige Modul-ID "${rawModul}".` }, 400);
+            }
+            const treffer = templates
+              .filter((t) => {
+                if (!istExportSichtbar(t)) return false;
+                if (rawModul && !t.targetModules.includes(rawModul)) return false;
+                return true;
+              })
+              .map((t) => ({
+                id: t.id,
+                scopeType: t.scopeType,
+                name: t.name,
+                description: t.description,
+                category: t.category,
+                domain: t.domain,
+                targetModules: [...t.targetModules],
+                fields: extrahiereTemplateFelder(t.templateJson),
+                pageCount: Math.max(1, t.templateJson.schemas.length),
+                updatedAt: t.updatedAt,
+              }));
+
+            return jsonResponse({
+              module: rawModul || null,
+              includedScopes: [
+                'user',
+                ...(kontext.club ? ['club'] : []),
+                ...(kontext.club && kontext.team ? ['team'] : []),
+              ],
+              templates: treffer,
+            });
+          }
+
+          const exportRenderMatch = pfad.match(/^\/export\/templates\/([^/]+)\/render$/);
+          if (method === 'POST' && exportRenderMatch) {
+            const id = decodeURIComponent(exportRenderMatch[1]);
+            const tpl = templates.find((t) => t.id === id && istExportSichtbar(t));
+            if (!tpl) {
+              return jsonResponse(
+                { fehler: 'Export-Template nicht gefunden oder nicht freigegeben.' },
+                404
+              );
+            }
+            try {
+              const rawInputs = Array.isArray(body.inputs) ? body.inputs : null;
+              const inputs =
+                rawInputs && rawInputs.length > 0
+                  ? rawInputs.map((e) =>
+                      fuelleInputDatensatzMitDefaults(
+                        tpl.templateJson,
+                        e as Record<string, unknown>
+                      )
+                    )
+                  : erstelleVorschauInputs(tpl.templateJson, tpl.sampleData);
+
+              const pdfBytes = await generate({
+                template: tpl.templateJson,
+                inputs,
+                plugins: PDFME_SCHEMA_PLUGINS,
+              });
+              const fileName = baueSicherenPdfDateinamen(
+                typeof body.fileName === 'string' && body.fileName.trim()
+                  ? body.fileName
+                  : tpl.name
+              );
+              return jsonResponse({
+                templateId: tpl.id,
+                templateName: tpl.name,
+                scopeType: tpl.scopeType,
+                fileName,
+                mimeType: 'application/pdf',
+                byteLength: pdfBytes.byteLength,
+                pageCount: Math.max(1, tpl.templateJson.schemas.length) * inputs.length,
+                pdfBase64: uint8ArrayZuBase64(pdfBytes),
+                generatedAt: new Date().toISOString(),
+              });
+            } catch (err) {
+              return jsonResponse(
+                { fehler: err instanceof Error ? err.message : 'PDF-Export fehlgeschlagen.' },
+                400
+              );
+            }
+          }
+
+          if (method === 'POST' && pfad === '/export/handoffs') {
+            const templateId = typeof body.templateId === 'string' ? body.templateId.trim() : '';
+            const sourceModule =
+              typeof body.sourceModule === 'string' ? body.sourceModule.trim().toLowerCase() : '';
+            if (!templateId || !istGueltigeModulId(sourceModule)) {
+              return jsonResponse(
+                { fehler: 'templateId und gültige sourceModule-ID erforderlich.' },
+                400
+              );
+            }
+            const tpl = templates.find((t) => t.id === templateId && istExportSichtbar(t));
+            if (!tpl) {
+              return jsonResponse(
+                { fehler: 'Export-Template nicht gefunden oder nicht freigegeben.' },
+                404
+              );
+            }
+            const rawInputs = Array.isArray(body.inputs) ? body.inputs : [];
+            const inputs =
+              rawInputs.length > 0
+                ? rawInputs.map((e) =>
+                    fuelleInputDatensatzMitDefaults(
+                      tpl.templateJson,
+                      e as Record<string, unknown>
+                    )
+                  )
+                : erstelleVorschauInputs(tpl.templateJson, tpl.sampleData);
+
+            const id = `hof-${erzeugeUuidV4Like()}`;
+            const now = new Date();
+            const expiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
+            const eintrag: HandoffEintrag = {
+              id,
+              userUuid: kontext.user.uuid,
+              templateId: tpl.id,
+              sourceModule,
+              fileName:
+                typeof body.fileName === 'string' && body.fileName.trim()
+                  ? body.fileName.trim()
+                  : null,
+              inputs,
+              expiresAt,
+              createdAt: now.toISOString(),
+            };
+            handoffs.unshift(eintrag);
+            return jsonResponse(
+              {
+                handoffId: id,
+                templateId: tpl.id,
+                templateName: tpl.name,
+                scopeType: tpl.scopeType,
+                sourceModule,
+                fileName: eintrag.fileName,
+                expiresAt,
+                openQuery: `?handoff=${encodeURIComponent(id)}`,
+              },
+              201
+            );
+          }
+
+          const handoffGetMatch = pfad.match(/^\/export\/handoffs\/([^/]+)$/);
+          if (method === 'GET' && handoffGetMatch) {
+            const handoffId = decodeURIComponent(handoffGetMatch[1]);
+            const eintrag = handoffs.find(
+              (h) =>
+                h.id === handoffId &&
+                h.userUuid === kontext.user.uuid &&
+                new Date(h.expiresAt).getTime() > Date.now()
+            );
+            if (!eintrag) {
+              return jsonResponse(
+                { fehler: 'Export-Übergabe nicht gefunden oder abgelaufen.' },
+                404
+              );
+            }
+            const tpl = templates.find((t) => t.id === eintrag.templateId && istExportSichtbar(t));
+            if (!tpl) {
+              return jsonResponse(
+                { fehler: 'Zugehörige Vorlage ist nicht mehr verfügbar.' },
+                404
+              );
+            }
+            return jsonResponse({
+              handoff: structuredClone(eintrag),
+              template: structuredClone(tpl),
+            });
+          }
+
+          return jsonResponse({ fehler: 'Export-Route nicht gefunden.' }, 404);
+        }
+
+        // -------------------------------------------------------------------
+        // 3. Standard-CRUD: User-Scope, Club-Scope oder Team-Scope
         // -------------------------------------------------------------------
         const istUserScope = kontext.scope === 'user';
+        const expliziteTeamId = istUserScope
+          ? ''
+          : query.get('teamId')?.trim() || kontext.team?.id || '';
+        const istEchterClubScope = kontext.scope === 'club' && !expliziteTeamId;
+        const aktiverScopeTyp: TemplateScopeTypDto = istUserScope
+          ? 'user'
+          : istEchterClubScope
+            ? 'club'
+            : 'team';
+
         const teamRolle = kontext.effektiveTeamRolle ?? 'TEAM_ADMIN';
         const clubRolle = kontext.clubRolle ?? 'CLUB_MEMBER';
         const darfVerwalten = istUserScope
           ? true
-          : teamRolle === 'TEAM_ADMIN' || clubRolle === 'CLUB_ADMIN' || Boolean(kontext.user.istSysadmin);
+          : istEchterClubScope
+            ? clubRolle === 'CLUB_ADMIN' || Boolean(kontext.user.istSysadmin)
+            : teamRolle === 'TEAM_ADMIN' ||
+              clubRolle === 'CLUB_ADMIN' ||
+              Boolean(kontext.user.istSysadmin);
         const nurFreigegebene = !istUserScope && !darfVerwalten;
         const isReadOnly = istUserScope
           ? false
-          : kontext.team?.status === 'ARCHIVED' || !darfVerwalten;
-        const aktiveTeamId = query.get('teamId')?.trim() || kontext.team?.id || '';
+          : istEchterClubScope
+            ? !darfVerwalten
+            : kontext.team?.status === 'ARCHIVED' || !darfVerwalten;
 
         const passtZumScope = (t: TeamTemplateDto) => {
-          if (istUserScope) {
+          if (aktiverScopeTyp === 'user') {
             return t.scopeType === 'user' && t.ownerUserUuid === kontext.user.uuid;
           }
-          if (t.scopeType !== 'team' || t.clubId !== kontext.club?.id || t.teamId !== aktiveTeamId) {
+          if (aktiverScopeTyp === 'club') {
+            if (t.scopeType !== 'club' || t.clubId !== kontext.club?.id) return false;
+            return nurFreigegebene ? t.published : true;
+          }
+          if (
+            t.scopeType !== 'team' ||
+            t.clubId !== kontext.club?.id ||
+            t.teamId !== expliziteTeamId
+          ) {
             return false;
           }
           return nurFreigegebene ? t.published : true;
@@ -419,11 +713,15 @@ export function erstelleVorschauBackendStore() {
         const sperrePruefen = () => {
           if (!darfVerwalten) {
             return jsonResponse(
-              { fehler: 'Nur Team- oder Vereinsadministratoren dürfen Team-PDF-Templates bearbeiten.' },
+              {
+                fehler: istEchterClubScope
+                  ? 'Nur Vereinsadministratoren dürfen Vereins-PDF-Templates bearbeiten.'
+                  : 'Nur Team- oder Vereinsadministratoren dürfen Team-PDF-Templates bearbeiten.',
+              },
               403
             );
           }
-          if (!istUserScope && kontext.team?.status === 'ARCHIVED') {
+          if (aktiverScopeTyp === 'team' && kontext.team?.status === 'ARCHIVED') {
             return jsonResponse(
               { fehler: 'Archiviertes Team: Änderungen an PDF-Templates sind gesperrt.' },
               409
@@ -448,7 +746,7 @@ export function erstelleVorschauBackendStore() {
             templates: gefiltert,
             isReadOnly,
             canDesign: darfVerwalten && !isReadOnly,
-            scopeType: istUserScope ? 'user' : 'team',
+            scopeType: aktiverScopeTyp,
           });
         }
 
@@ -468,7 +766,12 @@ export function erstelleVorschauBackendStore() {
             }
             const inputs =
               rawInputs && rawInputs.length > 0
-                ? rawInputs.map((e) => normalisiereInputDatensatz(e))
+                ? rawInputs.map((e) =>
+                    fuelleInputDatensatzMitDefaults(
+                      tpl.templateJson,
+                      e as Record<string, unknown>
+                    )
+                  )
                 : erstelleVorschauInputs(tpl.templateJson, tpl.sampleData);
 
             const pdfBytes = await generate({
@@ -504,21 +807,24 @@ export function erstelleVorschauBackendStore() {
             const name = typeof body.name === 'string' ? body.name.trim() : '';
             if (!name) return jsonResponse({ fehler: 'Vorlagenname ist erforderlich.' }, 400);
             const validated = validierePdfmeTemplateJson(body.templateJson);
+            const targetModules = bereinigeTargetModules(body.targetModules);
             const kat = GUELTIGE_KATALOG_KATEGORIEN.includes(body.category as KatalogKategorie)
               ? (body.category as KatalogKategorie)
               : 'general';
             const ts = new Date().toISOString();
             const neu: TeamTemplateDto = {
               id: `tpl-preview-${idZaehler++}`,
-              scopeType: istUserScope ? 'user' : 'team',
-              ownerUserUuid: istUserScope ? kontext.user.uuid : null,
-              clubId: istUserScope ? null : kontext.club?.id ?? null,
-              teamId: istUserScope ? null : aktiveTeamId,
-              published: istUserScope
-                ? body.published !== undefined
-                  ? Boolean(body.published)
-                  : true
-                : Boolean(body.published),
+              scopeType: aktiverScopeTyp,
+              ownerUserUuid: aktiverScopeTyp === 'user' ? kontext.user.uuid : null,
+              clubId: aktiverScopeTyp === 'user' ? null : kontext.club?.id ?? null,
+              teamId: aktiverScopeTyp === 'team' ? expliziteTeamId : null,
+              published:
+                aktiverScopeTyp === 'user'
+                  ? body.published !== undefined
+                    ? Boolean(body.published)
+                    : true
+                  : Boolean(body.published),
+              targetModules,
               name,
               description: typeof body.description === 'string' ? body.description.trim() : '',
               category: kat,
@@ -564,11 +870,15 @@ export function erstelleVorschauBackendStore() {
           const ts = new Date().toISOString();
           const neu: TeamTemplateDto = {
             id: `tpl-preview-${idZaehler++}`,
-            scopeType: istUserScope ? 'user' : 'team',
-            ownerUserUuid: istUserScope ? kontext.user.uuid : null,
-            clubId: istUserScope ? null : kontext.club?.id ?? null,
-            teamId: istUserScope ? null : aktiveTeamId,
-            published: istUserScope ? true : Boolean(body.published),
+            scopeType: aktiverScopeTyp,
+            ownerUserUuid: aktiverScopeTyp === 'user' ? kontext.user.uuid : null,
+            clubId: aktiverScopeTyp === 'user' ? null : kontext.club?.id ?? null,
+            teamId: aktiverScopeTyp === 'team' ? expliziteTeamId : null,
+            published: aktiverScopeTyp === 'user' ? true : Boolean(body.published),
+            targetModules:
+              body.targetModules !== undefined
+                ? bereinigeTargetModules(body.targetModules)
+                : [...(eintrag.targetModules ?? [])],
             name:
               typeof body.name === 'string' && body.name.trim()
                 ? body.name.trim()
@@ -624,6 +934,9 @@ export function erstelleVorschauBackendStore() {
               }
               if (body.published !== undefined) {
                 t.published = Boolean(body.published);
+              }
+              if (body.targetModules !== undefined) {
+                t.targetModules = bereinigeTargetModules(body.targetModules);
               }
               t.updatedBy = kontext.user.uuid;
               t.updatedAt = new Date().toISOString();

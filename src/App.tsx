@@ -1,27 +1,45 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveScope,
   BenutzerKonto,
   ClubKontext,
+  ClubRolle,
   TeamKontext,
   TeamRolle,
 } from '@sidelineos/plugin-sdk';
 import {
   Archive,
+  Building2,
+  ExternalLink,
+  FileDown,
   FileText,
   Moon,
+  Plug,
+  RefreshCw,
   ShieldCheck,
   Sun,
   User,
   Users,
 } from 'lucide-react';
 import pdfmePlugin from './client.tsx';
+import {
+  SCOPE_LABELS,
+  erstelleExportHandoffApi,
+  ladeExportTemplatesApi,
+  rendereExportTemplateApi,
+  type ApiFetchFn,
+  type ExportTemplateDto,
+} from './client/pdfmeApi.ts';
+import { base64ZuPdfBlobUrl, ladePdfUrlHerunter } from './client/pdfExport.ts';
 import { erstelleVorschauBackendStore } from './dev/previewBackendAdapter.ts';
 
 type VorschauAnsicht =
   | 'app-user'
+  | 'app-club-admin'
+  | 'app-club-member'
   | 'app-team-admin'
   | 'app-team-member'
+  | 'export-simulator'
   | 'panel-club'
   | 'panel-system';
 
@@ -89,20 +107,273 @@ const DEMO_MEMBER_USER: BenutzerKonto = {
 
 const PFAD_LABELS: Record<VorschauAnsicht, string> = {
   'app-user': '/app/pdfme (user:user-coach-1)',
+  'app-club-admin': '/app/pdfme (club:club-lions · CLUB_ADMIN)',
+  'app-club-member': '/app/pdfme (club:club-lions · CLUB_MEMBER)',
   'app-team-admin': '/app/pdfme (team · TEAM_ADMIN)',
   'app-team-member': '/app/pdfme (team · MEMBER)',
+  'export-simulator': 'Fremd-Plugin → /api/v2/plugins/pdfme/teams/:id/export/*',
   'panel-club': '/admin/club/pdfme-templates',
   'panel-system': '/admin/system/pdfme-catalog',
 };
 
+const SIMULATOR_BEISPIEL_DATEN: Record<string, { label: string; fileName: string; inputs: Record<string, unknown>[] }> = {
+  playbook: {
+    label: 'Playbook-Modul (2 Spielzüge → Mehrseiten-PDF)',
+    fileName: 'lions-playbook-export',
+    inputs: [
+      {
+        playName: 'Trips Right — Mesh Concept',
+        formationTag: '11 Personnel · Shotgun',
+        diagramCaption: 'X: Shallow Drag · Y: Sit @ 6 yds · Z: Deep Corner',
+        coachingPoints: 'QB liest zuerst Corner gegen Cover 2, dann Mesh-Kreuzung auf 5 Yards.',
+      },
+      {
+        playName: 'Twins Left — Inside Zone Read',
+        formationTag: '11 Personnel · Pistol',
+        diagramCaption: 'OL blockt Zone links · QB liest Backside DE',
+        coachingPoints: 'Bei Crashendem DE hält der QB und attackiert das C-Gap.',
+      },
+    ],
+  },
+  roster: {
+    label: 'Kader-Modul (Spieler-Tabelle)',
+    fileName: 'seniors-kader-2026',
+    inputs: [
+      {
+        clubName: 'SidelineOS Lions e.V.',
+        documentTitle: 'Aktueller Kader — Seniors Tackle',
+        seasonDate: '2026-04-12',
+        teamSummary: 'Seniors Tackle · 4 aktive Spieler im Export',
+        rosterTable: [
+          ['7', 'Lukas Weber', 'QB', 'Aktiv'],
+          ['24', 'Jonas Richter', 'RB', 'Aktiv'],
+          ['55', 'Tim Krause', 'LB', 'Aktiv'],
+          ['88', 'Max Hoffmann', 'WR', 'Verletzt'],
+        ],
+      },
+    ],
+  },
+  attendance: {
+    label: 'Anwesenheits- / Spieltags-Modul',
+    fileName: 'spieltag-checkliste-export',
+    inputs: [
+      {
+        clubName: 'SidelineOS Lions e.V.',
+        matchupTitle: 'Lions vs. Falcons — Heimspiel',
+        kickoffDate: '2026-05-10',
+        gameInfo: 'Kickoff 15:00 Uhr · Stadion Nord',
+        notes: 'Passcheck 90 Minuten vor Kickoff durch Team-Manager.',
+      },
+    ],
+  },
+};
+
+function FremdPluginExportSimulator({
+  apiFetch,
+  onOeffneHandoff,
+}: {
+  apiFetch: ApiFetchFn;
+  onOeffneHandoff: (handoffId: string) => void;
+}) {
+  const [modulId, setModulId] = useState<'playbook' | 'roster' | 'attendance'>('playbook');
+  const [templates, setTemplates] = useState<ExportTemplateDto[]>([]);
+  const [scopes, setScopes] = useState<string[]>([]);
+  const [laedt, setLaedt] = useState(true);
+  const [aktionId, setAktionId] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [fehler, setFehler] = useState<string | null>(null);
+
+  const ladeListe = useCallback(async () => {
+    setLaedt(true);
+    setFehler(null);
+    try {
+      const res = await ladeExportTemplatesApi(apiFetch, modulId);
+      setTemplates(res.templates);
+      setScopes(res.includedScopes);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Export-Templates konnten nicht geladen werden.');
+    } finally {
+      setLaedt(false);
+    }
+  }, [apiFetch, modulId]);
+
+  useEffect(() => {
+    void ladeListe();
+  }, [ladeListe]);
+
+  const beispiel = SIMULATOR_BEISPIEL_DATEN[modulId];
+
+  const handleDirektPdf = async (tpl: ExportTemplateDto) => {
+    setAktionId(`pdf:${tpl.id}`);
+    setFehler(null);
+    setStatus(null);
+    try {
+      const res = await rendereExportTemplateApi(apiFetch, tpl.id, {
+        inputs: beispiel.inputs,
+        fileName: beispiel.fileName,
+      });
+      const { url } = base64ZuPdfBlobUrl(res.pdfBase64);
+      ladePdfUrlHerunter(url, res.fileName);
+      setStatus(
+        `Direkt-Export erfolgreich: „${res.fileName}“ (${res.pageCount} Seite(n), ${(res.byteLength / 1024).toFixed(1)} KiB) aus Ebene „${SCOPE_LABELS[tpl.scopeType]}“.`
+      );
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Direkt-PDF fehlgeschlagen.');
+    } finally {
+      setAktionId(null);
+    }
+  };
+
+  const handleHandoff = async (tpl: ExportTemplateDto) => {
+    setAktionId(`hof:${tpl.id}`);
+    setFehler(null);
+    setStatus(null);
+    try {
+      const res = await erstelleExportHandoffApi(apiFetch, {
+        templateId: tpl.id,
+        sourceModule: modulId,
+        inputs: beispiel.inputs,
+        fileName: beispiel.fileName,
+      });
+      onOeffneHandoff(res.handoffId);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Handoff fehlgeschlagen.');
+    } finally {
+      setAktionId(null);
+    }
+  };
+
+  return (
+    <section className="sideline-pdfme-root space-y-5">
+      <header className="flex flex-wrap items-start justify-between gap-4 border-b border-sl-border pb-4">
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-sl-heading">
+            Fremd-Plugin Export-Simulator (v0.4.0)
+          </h1>
+          <p className="text-sm text-sl-muted">
+            Simuliert ein anderes SidelineOS-Modul, das über die Export-API alle passenden
+            Vorlagen aus allen Ebenen ({scopes.join(' + ') || 'user + club + team'}) abruft und
+            automatisch mit Modul-Daten befüllt.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Quell-Modul wählen"
+            value={modulId}
+            onChange={(e) => setModulId(e.target.value as 'playbook' | 'roster' | 'attendance')}
+            className="rounded-lg border border-sl-border bg-sl-surface px-3 py-1.5 font-mono text-xs text-sl-primary"
+          >
+            <option value="playbook">Modul: playbook</option>
+            <option value="roster">Modul: roster</option>
+            <option value="attendance">Modul: attendance</option>
+          </select>
+
+          <button
+            type="button"
+            disabled={laedt}
+            onClick={() => void ladeListe()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-surface px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${laedt ? 'animate-spin' : ''}`} />
+            Neu abfragen
+          </button>
+        </div>
+      </header>
+
+      {fehler && (
+        <div
+          role="alert"
+          className="rounded-lg border border-sl-danger bg-sl-surface px-4 py-3 text-sm text-sl-danger-text"
+        >
+          {fehler}
+        </div>
+      )}
+
+      {status && !fehler && (
+        <div className="rounded-lg border border-sl-border bg-sl-surface px-4 py-2.5 text-sm text-sl-success-text">
+          {status}
+        </div>
+      )}
+
+      <div className="rounded-xl border border-sl-border bg-sl-surface overflow-hidden">
+        <div className="border-b border-sl-border px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-sl-heading">
+            Verfügbare Export-Vorlagen für <code className="font-mono">{modulId}</code> ({templates.length})
+          </span>
+          <span className="text-xs text-sl-muted">{beispiel.label}</span>
+        </div>
+
+        {laedt ? (
+          <div className="px-5 py-8 text-center text-xs text-sl-muted">Lädt Export-Vorlagen…</div>
+        ) : templates.length === 0 ? (
+          <div className="px-5 py-10 text-center space-y-2">
+            <p className="text-sm font-medium text-sl-heading">
+              Keine freigegebenen Vorlagen für Modul „{modulId}“
+            </p>
+            <p className="text-xs text-sl-muted">
+              Markiere im Designer eine Vorlage mit <code className="font-mono">{modulId}</code>{' '}
+              und gib sie im Verein oder Team frei — sie erscheint dann sofort hier.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-sl-border">
+            {templates.map((tpl) => (
+              <div
+                key={tpl.id}
+                className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <span className="font-medium text-sl-heading">{tpl.name}</span>
+                    <span className="font-mono text-xs text-sl-accent">
+                      Ebene: {SCOPE_LABELS[tpl.scopeType]}
+                    </span>
+                  </div>
+                  {tpl.description && <p className="text-xs text-sl-muted">{tpl.description}</p>}
+                  <div className="text-xs text-sl-muted font-mono">
+                    Felder: {tpl.fields.map((f) => f.name).join(', ') || 'keine'}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={aktionId !== null}
+                    onClick={() => void handleHandoff(tpl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    {aktionId === `hof:${tpl.id}` ? 'Übergibt…' : 'Vorgefüllt nachbearbeiten (Option C)'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={aktionId !== null}
+                    onClick={() => void handleDirektPdf(tpl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                    {aktionId === `pdf:${tpl.id}` ? 'Rendert…' : 'Direkt als PDF (Option A)'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 /**
- * Lokale SidelineOS-Core-dev-Host-Vorschau (Multi-Scope & Rollen-Simulation).
- * Ermöglicht Live-Tests von persönlichem Bereich, Team-Admin, regulärem Mitglied und System-Katalog.
+ * Lokale SidelineOS-Core-dev-Host-Vorschau (Multi-Scope, echte Club-Ebene & Cross-Plugin Export-Simulator).
  */
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [ansicht, setAnsicht] = useState<VorschauAnsicht>('app-team-admin');
   const [teamId, setTeamId] = useState<string>(DEMO_TEAMS[0].id);
+  const [aktiverHandoffId, setAktiverHandoffId] = useState<string | null>(null);
   const storeRef = useRef<ReturnType<typeof erstelleVorschauBackendStore> | null>(null);
   if (!storeRef.current) {
     storeRef.current = erstelleVorschauBackendStore();
@@ -113,29 +384,46 @@ export default function App() {
   }, [theme]);
 
   const aktivesTeam = DEMO_TEAMS.find((t) => t.id === teamId) ?? DEMO_TEAMS[0];
-  const aktiverUser = ansicht === 'app-team-member' ? DEMO_MEMBER_USER : DEMO_ADMIN_USER;
-  const effektiveTeamRolle: TeamRolle = ansicht === 'app-team-member' ? 'MEMBER' : 'TEAM_ADMIN';
+  const istMemberAnsicht = ansicht === 'app-team-member' || ansicht === 'app-club-member';
+  const aktiverUser = istMemberAnsicht ? DEMO_MEMBER_USER : DEMO_ADMIN_USER;
+  const effektiveTeamRolle: TeamRolle | null =
+    ansicht === 'app-user' || ansicht === 'app-club-admin' || ansicht === 'app-club-member'
+      ? null
+      : ansicht === 'app-team-member'
+        ? 'MEMBER'
+        : 'TEAM_ADMIN';
+  const clubRolle: ClubRolle | null =
+    ansicht === 'app-user'
+      ? null
+      : istMemberAnsicht
+        ? 'CLUB_MEMBER'
+        : 'CLUB_ADMIN';
 
   const backendScope =
     ansicht === 'panel-system'
       ? 'system'
       : ansicht === 'app-user'
         ? 'user'
-        : ansicht === 'panel-club'
+        : ansicht === 'app-club-admin' || ansicht === 'app-club-member' || ansicht === 'panel-club'
           ? 'club'
           : 'team';
+
+  const kontextTeamFuerBackend =
+    ansicht === 'app-user' || ansicht === 'app-club-admin' || ansicht === 'app-club-member'
+      ? null
+      : aktivesTeam;
 
   const apiFetch = useMemo(
     () =>
       storeRef.current!.erstelleApiFetch({
         scope: backendScope,
         club: ansicht === 'app-user' ? null : DEMO_CLUB,
-        team: ansicht === 'app-user' ? null : aktivesTeam,
+        team: kontextTeamFuerBackend,
         user: aktiverUser,
-        clubRolle: ansicht === 'app-team-member' ? 'CLUB_MEMBER' : 'CLUB_ADMIN',
+        clubRolle,
         effektiveTeamRolle,
       }),
-    [backendScope, ansicht, aktivesTeam, aktiverUser, effektiveTeamRolle]
+    [backendScope, ansicht, kontextTeamFuerBackend, aktiverUser, clubRolle, effektiveTeamRolle]
   );
 
   const HauptAnsicht = pdfmePlugin.HauptAnsicht;
@@ -144,7 +432,9 @@ export default function App() {
   const activeScope: ActiveScope =
     ansicht === 'app-user'
       ? { type: 'user', id: aktiverUser.uuid }
-      : { type: 'team', id: aktivesTeam.id };
+      : ansicht === 'app-club-admin' || ansicht === 'app-club-member'
+        ? { type: 'club', id: DEMO_CLUB.id }
+        : { type: 'team', id: aktivesTeam.id };
 
   const navItems: Array<{
     id: VorschauAnsicht;
@@ -153,11 +443,20 @@ export default function App() {
     icon: typeof User;
   }> = [
     { id: 'app-user', gruppe: 'App-Surface (Multi-Scope)', label: 'Persönlicher Bereich', icon: User },
+    { id: 'app-club-admin', gruppe: 'App-Surface (Multi-Scope)', label: 'Verein (Club-Admin)', icon: Building2 },
+    { id: 'app-club-member', gruppe: 'App-Surface (Multi-Scope)', label: 'Verein (Mitglied)', icon: FileText },
     { id: 'app-team-admin', gruppe: 'App-Surface (Multi-Scope)', label: 'Team (Admin / Designer)', icon: Users },
     { id: 'app-team-member', gruppe: 'App-Surface (Multi-Scope)', label: 'Team (Mitglied / Ausfüllen)', icon: FileText },
+    { id: 'export-simulator', gruppe: 'Plugin-Integration', label: 'Fremd-Plugin Export-Demo', icon: Plug },
     { id: 'panel-club', gruppe: 'Einstellungen', label: 'Club-Admin: Templates', icon: FileText },
     { id: 'panel-system', gruppe: 'Einstellungen', label: 'System: PDF-Katalog', icon: ShieldCheck },
   ];
+
+  const zeigeTeamAuswahl =
+    ansicht === 'app-team-admin' ||
+    ansicht === 'app-team-member' ||
+    ansicht === 'export-simulator' ||
+    ansicht === 'panel-club';
 
   return (
     <div className="min-h-screen bg-sl-canvas text-sl-primary flex flex-col">
@@ -173,7 +472,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {ansicht !== 'app-user' && ansicht !== 'panel-system' && (
+          {zeigeTeamAuswahl && (
             <select
               aria-label="Aktives Team wählen"
               value={teamId}
@@ -202,7 +501,7 @@ export default function App() {
       <div className="flex flex-1 min-h-0">
         {/* Ebene 2: ContextSidebar (248px) */}
         <aside className="w-[248px] shrink-0 border-r border-sl-border bg-sl-surface p-3 space-y-4 hidden md:block">
-          {['App-Surface (Multi-Scope)', 'Einstellungen'].map((gruppe) => (
+          {['App-Surface (Multi-Scope)', 'Plugin-Integration', 'Einstellungen'].map((gruppe) => (
             <div key={gruppe} className="space-y-1">
               <div className="px-2.5 text-xs font-medium text-sl-muted">{gruppe}</div>
               {navItems
@@ -213,7 +512,10 @@ export default function App() {
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => setAnsicht(item.id)}
+                      onClick={() => {
+                        setAktiverHandoffId(null);
+                        setAnsicht(item.id);
+                      }}
                       className={`w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-left whitespace-nowrap ${
                         ansicht === item.id
                           ? 'bg-sl-elevated font-medium text-sl-heading'
@@ -236,7 +538,10 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setAnsicht(item.id)}
+                onClick={() => {
+                  setAktiverHandoffId(null);
+                  setAnsicht(item.id);
+                }}
                 className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
                   ansicht === item.id ? 'bg-sl-elevated text-sl-heading' : 'text-sl-muted'
                 }`}
@@ -258,30 +563,37 @@ export default function App() {
                 </div>
               )}
 
-            {ansicht.startsWith('app-') && HauptAnsicht ? (
+            {ansicht === 'export-simulator' ? (
+              <FremdPluginExportSimulator
+                apiFetch={apiFetch}
+                onOeffneHandoff={(handoffId) => {
+                  setAktiverHandoffId(handoffId);
+                  setAnsicht('app-team-admin');
+                }}
+              />
+            ) : ansicht.startsWith('app-') && HauptAnsicht ? (
               <HauptAnsicht
                 ctx={{
                   pluginId: 'pdfme',
                   activeScope,
                   club: ansicht === 'app-user' ? null : DEMO_CLUB,
-                  team: ansicht === 'app-user' ? null : aktivesTeam,
-                  isReadOnly: ansicht !== 'app-user' && aktivesTeam.status === 'ARCHIVED',
-                  clubRolle:
-                    ansicht === 'app-user'
-                      ? null
-                      : ansicht === 'app-team-member'
-                        ? 'CLUB_MEMBER'
-                        : 'CLUB_ADMIN',
-                  effektiveTeamRolle: ansicht === 'app-user' ? null : effektiveTeamRolle,
+                  team: kontextTeamFuerBackend,
+                  isReadOnly:
+                    (ansicht === 'app-team-admin' || ansicht === 'app-team-member') &&
+                    aktivesTeam.status === 'ARCHIVED',
+                  clubRolle,
+                  effektiveTeamRolle,
                   user: aktiverUser,
                   userGroups: [],
-                  activeView: '',
+                  activeView: aktiverHandoffId ? `?handoff=${aktiverHandoffId}` : '',
                   navigateToView: () => {},
                   locale: 'de',
                   apiBaseUrl:
                     ansicht === 'app-user'
                       ? '/api/v2/plugins/pdfme/me'
-                      : `/api/v2/plugins/pdfme/teams/${aktivesTeam.id}`,
+                      : ansicht === 'app-club-admin' || ansicht === 'app-club-member'
+                        ? `/api/v2/plugins/pdfme/clubs/${DEMO_CLUB.id}`
+                        : `/api/v2/plugins/pdfme/teams/${aktivesTeam.id}`,
                   apiFetch,
                 }}
               />

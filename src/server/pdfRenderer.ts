@@ -4,12 +4,12 @@ import {
   PDFME_SCHEMA_PLUGINS,
   baueSicherenPdfDateinamen,
   erstelleVorschauInputs,
-  normalisiereInputDatensatz,
+  fuelleInputDatensatzMitDefaults,
 } from '../shared/pdfmePlugins.ts';
 import { PdfmeBackendFehler } from './catalogSync.ts';
 
 export const MAX_RENDER_DATENSAETZE = 50;
-export const MAX_RENDER_INPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_RENDER_INPUT_BYTES = 10 * 1024 * 1024; // 10 MiB (inkl. Playbook-Bilder)
 
 export interface ServerPdfRenderErgebnis {
   mimeType: 'application/pdf';
@@ -21,8 +21,9 @@ export interface ServerPdfRenderErgebnis {
 }
 
 /**
- * Validiert und normalisiert `inputs` für den serverseitigen PDF-Render-Endpunkt.
- * Erzwingt Obergrenzen für Datensatz-Anzahl und Payload-Größe.
+ * Validiert und normalisiert `inputs` für den serverseitigen PDF-Render- und Handoff-Endpunkt.
+ * Erzwingt Obergrenzen für Datensatz-Anzahl (50) und Payload-Größe (10 MiB) und mappt
+ * Modul-Daten 1:1 auf die Template-Felder (fehlende Felder nutzen Template-Defaults).
  */
 export function validiereUndNormalisiereRenderInputs(
   rawInputs: unknown,
@@ -67,7 +68,7 @@ export function validiereUndNormalisiereRenderInputs(
         'INVALID_RENDER_INPUTS'
       );
     }
-    normalisiert.push(normalisiereInputDatensatz(eintrag as Record<string, unknown>));
+    normalisiert.push(fuelleInputDatensatzMitDefaults(template, eintrag as Record<string, unknown>));
   }
 
   const payloadBytes = Buffer.byteLength(JSON.stringify(normalisiert), 'utf8');
