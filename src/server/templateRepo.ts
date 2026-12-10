@@ -13,10 +13,19 @@ import {
   type PdfmeServerDeps,
 } from './catalogSync.ts';
 
+export type TemplateScopeTyp = 'user' | 'team';
+
+export type TemplateScopeZiel =
+  | { scopeType: 'user'; ownerUserUuid: string }
+  | { scopeType: 'team'; clubId: string; teamId: string };
+
 export interface TeamTemplateDatensatz {
   id: string;
-  clubId: string;
-  teamId: string;
+  scopeType: TemplateScopeTyp;
+  ownerUserUuid: string | null;
+  clubId: string | null;
+  teamId: string | null;
+  published: boolean;
   name: string;
   description: string;
   category: KatalogKategorie;
@@ -37,8 +46,11 @@ export interface TeamTemplateDatensatz {
 
 interface TeamTemplateDbZeile {
   id: string;
-  club_id: string;
-  team_id: string;
+  scope_type: string;
+  owner_user_uuid: string | null;
+  club_id: string | null;
+  team_id: string | null;
+  published: boolean;
   name: string;
   description: string;
   category: string;
@@ -54,6 +66,11 @@ interface TeamTemplateDbZeile {
   created_at: string | Date;
   updated_at: string | Date;
 }
+
+const SELECT_SPALTEN = `id, scope_type, owner_user_uuid, club_id, team_id, published, name,
+  description, category, domain, template_json, sample_data_json, base_pdf_storage_key,
+  catalog_source_id, catalog_template_id, catalog_version, created_by, updated_by,
+  created_at, updated_at`;
 
 const KATEGORIEN_SET = new Set<string>(GUELTIGE_KATALOG_KATEGORIEN);
 
@@ -102,6 +119,19 @@ function bereinigeSampleData(raw: unknown): Record<string, string>[] {
   return raw as Record<string, string>[];
 }
 
+function baueScopeWhere(ziel: TemplateScopeZiel): { klausel: string; params: unknown[] } {
+  if (ziel.scopeType === 'user') {
+    return {
+      klausel: `scope_type = 'user' AND owner_user_uuid = $1`,
+      params: [ziel.ownerUserUuid],
+    };
+  }
+  return {
+    klausel: `scope_type = 'team' AND club_id = $1 AND team_id = $2`,
+    params: [ziel.clubId, ziel.teamId],
+  };
+}
+
 function mappeTeamTemplate(
   zeile: TeamTemplateDbZeile,
   katalogVersionen: Map<string, string>
@@ -117,8 +147,11 @@ function mappeTeamTemplate(
 
   return {
     id: zeile.id,
-    clubId: zeile.club_id,
-    teamId: zeile.team_id,
+    scopeType: zeile.scope_type === 'user' ? 'user' : 'team',
+    ownerUserUuid: zeile.owner_user_uuid ?? null,
+    clubId: zeile.club_id ?? null,
+    teamId: zeile.team_id ?? null,
+    published: Boolean(zeile.published),
     name: zeile.name,
     description: zeile.description ?? '',
     category: KATEGORIEN_SET.has(zeile.category)
@@ -154,57 +187,57 @@ async function ladeKatalogVersionsMap(
       map.set(`${t.sourceId}:${t.id}`, t.version);
     }
   } catch {
-    // Katalog-Abgleich ist rein informativ und blockiert niemals lokale Team-Templates
+    // Katalog-Abgleich ist rein informativ und blockiert niemals gespeicherte Templates
   }
   return map;
 }
 
-export async function listeTeamTemplates(
+export async function listeTemplates(
   db: PluginDbScope,
-  clubId: string,
-  teamId: string,
+  ziel: TemplateScopeZiel,
+  optionen: { nurFreigegebene?: boolean } = {},
   deps: PdfmeServerDeps = {}
 ): Promise<TeamTemplateDatensatz[]> {
+  const scope = baueScopeWhere(ziel);
+  const freigabeKlausel = optionen.nurFreigegebene ? ' AND published = TRUE' : '';
   const [res, versionen] = await Promise.all([
     db.query<TeamTemplateDbZeile>(
-      `SELECT id, club_id, team_id, name, description, category, domain, template_json,
-              sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
-              catalog_version, created_by, updated_by, created_at, updated_at
+      `SELECT ${SELECT_SPALTEN}
        FROM team_templates
-       WHERE club_id = $1 AND team_id = $2
+       WHERE ${scope.klausel}${freigabeKlausel}
        ORDER BY updated_at DESC`,
-      [clubId, teamId]
+      scope.params
     ),
     ladeKatalogVersionsMap(db, deps),
   ]);
   return res.rows.map((z) => mappeTeamTemplate(z, versionen));
 }
 
-export async function holeTeamTemplate(
+export async function holeTemplate(
   db: PluginDbScope,
-  clubId: string,
-  teamId: string,
+  ziel: TemplateScopeZiel,
   templateId: string,
+  optionen: { nurFreigegebene?: boolean } = {},
   deps: PdfmeServerDeps = {}
 ): Promise<TeamTemplateDatensatz | null> {
+  const scope = baueScopeWhere(ziel);
+  const idParamIndex = scope.params.length + 1;
+  const freigabeKlausel = optionen.nurFreigegebene ? ' AND published = TRUE' : '';
   const res = await db.query<TeamTemplateDbZeile>(
-    `SELECT id, club_id, team_id, name, description, category, domain, template_json,
-            sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
-            catalog_version, created_by, updated_by, created_at, updated_at
+    `SELECT ${SELECT_SPALTEN}
      FROM team_templates
-     WHERE club_id = $1 AND team_id = $2 AND id = $3`,
-    [clubId, teamId, templateId]
+     WHERE ${scope.klausel} AND id = $${idParamIndex}${freigabeKlausel}`,
+    [...scope.params, templateId]
   );
   if (!res.rows[0]) return null;
   const versionen = await ladeKatalogVersionsMap(db, deps);
   return mappeTeamTemplate(res.rows[0], versionen);
 }
 
-export async function erstelleTeamTemplate(
+export async function erstelleTemplate(
   db: PluginDbScope,
   input: {
-    clubId: string;
-    teamId: string;
+    ziel: TemplateScopeZiel;
     userUuid: string;
     name?: unknown;
     description?: unknown;
@@ -213,6 +246,7 @@ export async function erstelleTeamTemplate(
     templateJson?: unknown;
     sampleData?: unknown;
     basePdfStorageKey?: unknown;
+    published?: unknown;
   }
 ): Promise<TeamTemplateDatensatz> {
   const name = typeof input.name === 'string' ? input.name.trim() : '';
@@ -229,21 +263,35 @@ export async function erstelleTeamTemplate(
       ? input.basePdfStorageKey.trim()
       : null;
 
+  // Persönliche Templates sind für den Besitzer direkt nutzbar; neue Team-Templates erfordern explizite Freigabe
+  const published =
+    input.ziel.scopeType === 'user'
+      ? input.published !== undefined
+        ? Boolean(input.published)
+        : true
+      : Boolean(input.published);
+
   const id = `tpl-${crypto.randomUUID().slice(0, 12)}`;
+  const ownerUserUuid = input.ziel.scopeType === 'user' ? input.ziel.ownerUserUuid : null;
+  const clubId = input.ziel.scopeType === 'team' ? input.ziel.clubId : null;
+  const teamId = input.ziel.scopeType === 'team' ? input.ziel.teamId : null;
+
   const res = await db.query<TeamTemplateDbZeile>(
     `INSERT INTO team_templates (
-       id, club_id, team_id, name, description, category, domain,
+       id, scope_type, owner_user_uuid, club_id, team_id, published,
+       name, description, category, domain,
        template_json, sample_data_json, base_pdf_storage_key,
        created_by, updated_by
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $11)
-     RETURNING id, club_id, team_id, name, description, category, domain, template_json,
-               sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
-               catalog_version, created_by, updated_by, created_at, updated_at`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $14)
+     RETURNING ${SELECT_SPALTEN}`,
     [
       id,
-      input.clubId,
-      input.teamId,
+      input.ziel.scopeType,
+      ownerUserUuid,
+      clubId,
+      teamId,
+      published,
       name,
       description,
       category,
@@ -257,11 +305,10 @@ export async function erstelleTeamTemplate(
   return mappeTeamTemplate(res.rows[0], new Map());
 }
 
-export async function aktualisiereTeamTemplate(
+export async function aktualisiereTemplate(
   db: PluginDbScope,
   params: {
-    clubId: string;
-    teamId: string;
+    ziel: TemplateScopeZiel;
     templateId: string;
     userUuid: string;
     patch: {
@@ -272,24 +319,27 @@ export async function aktualisiereTeamTemplate(
       templateJson?: unknown;
       sampleData?: unknown;
       basePdfStorageKey?: unknown;
+      published?: unknown;
     };
   },
   deps: PdfmeServerDeps = {}
 ): Promise<TeamTemplateDatensatz | null> {
+  const scope = baueScopeWhere(params.ziel);
+  const idIdx = scope.params.length + 1;
   const bestehend = await db.query<TeamTemplateDbZeile>(
-    `SELECT id, club_id, team_id, name, description, category, domain, template_json,
-            sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
-            catalog_version, created_by, updated_by, created_at, updated_at
+    `SELECT ${SELECT_SPALTEN}
      FROM team_templates
-     WHERE club_id = $1 AND team_id = $2 AND id = $3`,
-    [params.clubId, params.teamId, params.templateId]
+     WHERE ${scope.klausel} AND id = $${idIdx}`,
+    [...scope.params, params.templateId]
   );
   const aktuell = bestehend.rows[0];
   if (!aktuell) return null;
 
   const name =
     params.patch.name !== undefined
-      ? typeof params.patch.name === 'string' && params.patch.name.trim().length > 0 && params.patch.name.trim().length <= 120
+      ? typeof params.patch.name === 'string' &&
+        params.patch.name.trim().length > 0 &&
+        params.patch.name.trim().length <= 120
         ? params.patch.name.trim()
         : (() => {
             throw new PdfmeBackendFehler('Ungültiger Template-Name.', 400, 'INVALID_NAME');
@@ -333,25 +383,29 @@ export async function aktualisiereTeamTemplate(
         : null
       : aktuell.base_pdf_storage_key;
 
+  const published =
+    params.patch.published !== undefined ? Boolean(params.patch.published) : Boolean(aktuell.published);
+
   const now = (deps.now ?? (() => new Date()))();
+  const baseParamCount = scope.params.length + 1;
+  const p = (offset: number) => `$${baseParamCount + offset}`;
+
   const res = await db.query<TeamTemplateDbZeile>(
     `UPDATE team_templates
-     SET name = $4,
-         description = $5,
-         category = $6,
-         domain = $7,
-         template_json = $8::jsonb,
-         sample_data_json = $9::jsonb,
-         base_pdf_storage_key = $10,
-         updated_by = $11,
-         updated_at = $12
-     WHERE club_id = $1 AND team_id = $2 AND id = $3
-     RETURNING id, club_id, team_id, name, description, category, domain, template_json,
-               sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
-               catalog_version, created_by, updated_by, created_at, updated_at`,
+     SET name = ${p(1)},
+         description = ${p(2)},
+         category = ${p(3)},
+         domain = ${p(4)},
+         template_json = ${p(5)}::jsonb,
+         sample_data_json = ${p(6)}::jsonb,
+         base_pdf_storage_key = ${p(7)},
+         published = ${p(8)},
+         updated_by = ${p(9)},
+         updated_at = ${p(10)}
+     WHERE ${scope.klausel} AND id = $${idIdx}
+     RETURNING ${SELECT_SPALTEN}`,
     [
-      params.clubId,
-      params.teamId,
+      ...scope.params,
       params.templateId,
       name,
       description,
@@ -360,6 +414,7 @@ export async function aktualisiereTeamTemplate(
       JSON.stringify(templateJson),
       JSON.stringify(sampleData),
       basePdfStorageKey,
+      published,
       params.userUuid,
       now.toISOString(),
     ]
@@ -368,32 +423,33 @@ export async function aktualisiereTeamTemplate(
   return mappeTeamTemplate(res.rows[0], versionen);
 }
 
-export async function loescheTeamTemplate(
+export async function loescheTemplate(
   db: PluginDbScope,
-  clubId: string,
-  teamId: string,
+  ziel: TemplateScopeZiel,
   templateId: string
 ): Promise<boolean> {
+  const scope = baueScopeWhere(ziel);
+  const idIdx = scope.params.length + 1;
   const res = await db.query(
-    `DELETE FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3`,
-    [clubId, teamId, templateId]
+    `DELETE FROM team_templates WHERE ${scope.klausel} AND id = $${idIdx}`,
+    [...scope.params, templateId]
   );
   return res.rowCount > 0;
 }
 
 /**
- * Copy-on-Import: Übernimmt ein Katalog-Template als eigenständige, bearbeitbare Team-Kopie.
- * Bestehende Team-Templates werden dabei niemals still überschrieben.
+ * Copy-on-Import: Übernimmt ein Katalog-Template als eigenständige Kopie im User- oder Team-Scope.
+ * Team-Importe starten standardmäßig als Entwurf (published = false) bis zur Freigabe durch den Ersteller/Admin.
  */
-export async function importiereKatalogTemplateFuerTeam(
+export async function importiereKatalogTemplate(
   db: PluginDbScope,
   params: {
-    clubId: string;
-    teamId: string;
+    ziel: TemplateScopeZiel;
     userUuid: string;
     sourceId: string;
     catalogTemplateId: string;
     customName?: unknown;
+    published?: unknown;
   },
   deps: PdfmeServerDeps = {}
 ): Promise<TeamTemplateDatensatz> {
@@ -408,21 +464,34 @@ export async function importiereKatalogTemplateFuerTeam(
       ? params.customName.trim().slice(0, 120)
       : eintrag.name;
 
+  const published =
+    params.ziel.scopeType === 'user'
+      ? params.published !== undefined
+        ? Boolean(params.published)
+        : true
+      : Boolean(params.published);
+
   const id = `tpl-${crypto.randomUUID().slice(0, 12)}`;
+  const ownerUserUuid = params.ziel.scopeType === 'user' ? params.ziel.ownerUserUuid : null;
+  const clubId = params.ziel.scopeType === 'team' ? params.ziel.clubId : null;
+  const teamId = params.ziel.scopeType === 'team' ? params.ziel.teamId : null;
+
   const res = await db.query<TeamTemplateDbZeile>(
     `INSERT INTO team_templates (
-       id, club_id, team_id, name, description, category, domain,
+       id, scope_type, owner_user_uuid, club_id, team_id, published,
+       name, description, category, domain,
        template_json, sample_data_json, catalog_source_id, catalog_template_id,
        catalog_version, created_by, updated_by
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $13)
-     RETURNING id, club_id, team_id, name, description, category, domain, template_json,
-               sample_data_json, base_pdf_storage_key, catalog_source_id, catalog_template_id,
-               catalog_version, created_by, updated_by, created_at, updated_at`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $16)
+     RETURNING ${SELECT_SPALTEN}`,
     [
       id,
-      params.clubId,
-      params.teamId,
+      params.ziel.scopeType,
+      ownerUserUuid,
+      clubId,
+      teamId,
+      published,
       name,
       eintrag.descriptionDe,
       eintrag.category,

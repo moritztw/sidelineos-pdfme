@@ -6,6 +6,7 @@ import type {
   SidelineBackendPlugin,
 } from '@sidelineos/plugin-sdk';
 import sql001 from '../migrations/001_pdfme_schema.sql';
+import sql002 from '../migrations/002_user_scope_and_visibility.sql';
 import manifest from '../plugin.json';
 import {
   PdfmeBackendFehler,
@@ -19,12 +20,13 @@ import {
   type PdfmeServerDeps,
 } from './server/catalogSync.ts';
 import {
-  aktualisiereTeamTemplate,
-  erstelleTeamTemplate,
-  holeTeamTemplate,
-  importiereKatalogTemplateFuerTeam,
-  listeTeamTemplates,
-  loescheTeamTemplate,
+  aktualisiereTemplate,
+  erstelleTemplate,
+  holeTemplate,
+  importiereKatalogTemplate,
+  listeTemplates,
+  loescheTemplate,
+  type TemplateScopeZiel,
 } from './server/templateRepo.ts';
 import {
   rendereTeamTemplatePdf,
@@ -71,8 +73,12 @@ function hatTeamAdminZugriff(ctx: PluginBackendKontext): boolean {
   );
 }
 
-function hatTeamLeseOderRenderZugriff(ctx: PluginBackendKontext): boolean {
-  return hatTeamAdminZugriff(ctx) || ctx.effektiveTeamRolle === 'STAFF';
+function hatTeamNutzungsZugriff(ctx: PluginBackendKontext): boolean {
+  return (
+    hatTeamAdminZugriff(ctx) ||
+    ctx.effektiveTeamRolle === 'STAFF' ||
+    ctx.effektiveTeamRolle === 'MEMBER'
+  );
 }
 
 const TEAM_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -82,11 +88,9 @@ function loeseTeamIdAuf(
   ctx: PluginBackendKontext,
   body: Record<string, unknown>
 ): string | null {
-  // Im echten Team-Scope (/teams/:teamId) hat der Core-verifizierte Team-Kontext immer Vorrang
   if (ctx.team?.id) {
     return ctx.team.id;
   }
-  // Im Club-Scope (SettingsPanel target: 'club' -> /clubs/:clubId) setzt SidelineOS-Core ctx.team = null
   const kandidat =
     typeof req.query.teamId === 'string'
       ? req.query.teamId.trim()
@@ -103,8 +107,8 @@ function istArchiviertReadOnly(ctx: PluginBackendKontext): boolean {
   return Boolean(ctx.isReadOnly || ctx.team?.status === 'ARCHIVED');
 }
 
-function pruefeTeamSchreibzugriff(ctx: PluginBackendKontext): PluginBackendAntwort | null {
-  if (istArchiviertReadOnly(ctx)) {
+function pruefeSchreibzugriff(ctx: PluginBackendKontext, istUserScope: boolean): PluginBackendAntwort | null {
+  if (!istUserScope && istArchiviertReadOnly(ctx)) {
     return {
       status: 409,
       body: {
@@ -117,7 +121,7 @@ function pruefeTeamSchreibzugriff(ctx: PluginBackendKontext): PluginBackendAntwo
 }
 
 /**
- * Erstellt das SidelineOS-PDFme Backend-Plugin (SDK v2.0).
+ * Erstellt das SidelineOS-PDFme Backend-Plugin (SDK v2.0, Multi-Scope für SidelineOS-Core dev).
  * Optionale `deps` ermöglichen deterministische Tests ohne echtes Netzwerk.
  */
 export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): SidelineBackendPlugin {
@@ -211,31 +215,50 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
       }
 
       // =====================================================================
-      // 2. TEAM-/CLUB-SCOPE (/admin/club/pdfme-templates & Cross-Plugin Render)
+      // 2. PERSÖNLICHER USER-SCOPE (/me/*) ODER TEAM-/CLUB-SCOPE
       // =====================================================================
-      if (!ctx.club) {
+      const istUserScope = req.scope === 'user';
+
+      if (istUserScope && !ctx.user?.uuid) {
         return {
-          status: 400,
+          status: 401,
           body: {
-            fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Vereins-Kontext erforderlich.',
-            code: 'CLUB_CONTEXT_REQUIRED',
+            fehler: 'Für persönliche PDF-Templates ist eine gültige Anmeldung erforderlich.',
+            code: 'AUTH_REQUIRED',
           },
         };
       }
 
-      if (!hatTeamLeseOderRenderZugriff(ctx)) {
-        return {
-          status: 403,
-          body: {
-            fehler: 'Nur Team-Admins, Staff oder Vereinsadministratoren dürfen auf PDF-Templates zugreifen.',
-            code: 'TEAM_ACCESS_REQUIRED',
-          },
-        };
+      if (!istUserScope) {
+        if (!ctx.club) {
+          return {
+            status: 400,
+            body: {
+              fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Vereins-Kontext erforderlich.',
+              code: 'CLUB_CONTEXT_REQUIRED',
+            },
+          };
+        }
+
+        if (!hatTeamNutzungsZugriff(ctx)) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Keine Berechtigung für den Zugriff auf Team-PDF-Templates.',
+              code: 'TEAM_ACCESS_REQUIRED',
+            },
+          };
+        }
       }
 
-      // Katalog-Templates sind für Team-/Vereins-Admins lesbar (benötigen keine teamId)
+      const darfVerwalten = istUserScope ? true : hatTeamAdminZugriff(ctx);
+      const nurFreigegebene = !istUserScope && !darfVerwalten;
+      const isReadOnly = istUserScope ? false : istArchiviertReadOnly(ctx) || !darfVerwalten;
+      const canDesign = darfVerwalten && (istUserScope || !istArchiviertReadOnly(ctx));
+
+      // Katalog-Vorlagen durchsuchen: im User-Scope für den Besitzer, im Team/Club-Scope nur für Admins
       if (method === 'GET' && pfad === '/catalog-templates') {
-        if (!hatTeamAdminZugriff(ctx)) {
+        if (!darfVerwalten) {
           return {
             status: 403,
             body: {
@@ -248,22 +271,34 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         return { status: 200, body: ergebnis };
       }
 
-      const aktiveTeamId = loeseTeamIdAuf(req, ctx, body);
-      if (!aktiveTeamId) {
-        return {
-          status: 400,
-          body: {
-            fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Team-Kontext erforderlich.',
-            code: 'TEAM_CONTEXT_REQUIRED',
-          },
-        };
+      let ziel: TemplateScopeZiel;
+      let dateiPraefix: string;
+
+      if (istUserScope) {
+        ziel = { scopeType: 'user', ownerUserUuid: ctx.user.uuid };
+        dateiPraefix = ctx.user.benutzername || 'mein-dokument';
+      } else {
+        const aktiveTeamId = loeseTeamIdAuf(req, ctx, body);
+        if (!aktiveTeamId) {
+          return {
+            status: 400,
+            body: {
+              fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Team-Kontext erforderlich.',
+              code: 'TEAM_CONTEXT_REQUIRED',
+            },
+          };
+        }
+        ziel = { scopeType: 'team', clubId: ctx.club!.id, teamId: aktiveTeamId };
+        dateiPraefix = ctx.team?.slug ?? aktiveTeamId;
       }
 
-      // Phase 4: Wiederverwendbarer serverseitiger PDF-Render-Endpunkt (auch für STAFF & archivierte Teams)
+      // Serverseitiger PDF-Render-Endpunkt:
+      // - User-Scope: eigene Templates
+      // - Team-Scope: alle Team-Mitglieder (MEMBER/STAFF) für freigegebene Templates, Admins für alle
       const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
       if (method === 'POST' && renderMatch) {
         const templateId = decodeURIComponent(renderMatch[1]);
-        const vorhanden = await holeTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId, deps);
+        const vorhanden = await holeTemplate(ctx.db, ziel, templateId, { nurFreigegebene }, deps);
         if (!vorhanden) {
           return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
         }
@@ -276,7 +311,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         const fileNameHint =
           typeof body.fileName === 'string' && body.fileName.trim()
             ? body.fileName.trim()
-            : `${ctx.team?.slug ?? aktiveTeamId}-${vorhanden.name}`;
+            : `${dateiPraefix}-${vorhanden.name}`;
         const gerendert = await rendereTeamTemplatePdf({
           template: vorhanden.templateJson,
           inputs,
@@ -294,48 +329,57 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         };
       }
 
-      // Team-Templates auflisten (TEAM_ADMIN, CLUB_ADMIN, STAFF)
+      // Templates auflisten (MEMBER/STAFF erhalten nur freigegebene Team-Templates)
       if (method === 'GET' && (pfad === '/' || pfad === '/templates')) {
-        const templates = await listeTeamTemplates(ctx.db, ctx.club.id, aktiveTeamId, deps);
+        const templates = await listeTemplates(ctx.db, ziel, { nurFreigegebene }, deps);
         return {
           status: 200,
-          body: { templates, isReadOnly: istArchiviertReadOnly(ctx) || !hatTeamAdminZugriff(ctx) },
+          body: {
+            templates,
+            isReadOnly,
+            canDesign,
+            scopeType: ziel.scopeType,
+          },
         };
       }
 
-      // Einzelnes Team-Template lesen (TEAM_ADMIN, CLUB_ADMIN, STAFF)
+      // Einzelnes Template lesen (MEMBER/STAFF nur wenn freigegeben)
       const getSingleMatch = method === 'GET' ? pfad.match(/^\/templates\/([^/]+)$/) : null;
       if (getSingleMatch) {
         const templateId = decodeURIComponent(getSingleMatch[1]);
-        const template = await holeTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId, deps);
+        const template = await holeTemplate(ctx.db, ziel, templateId, { nurFreigegebene }, deps);
         if (!template) {
           return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
         }
         return {
           status: 200,
-          body: { template, isReadOnly: istArchiviertReadOnly(ctx) || !hatTeamAdminZugriff(ctx) },
+          body: {
+            template,
+            isReadOnly,
+            canDesign,
+            scopeType: ziel.scopeType,
+          },
         };
       }
 
-      // Ab hier Schreib-/Verwaltungs-Endpunkte: strikt TEAM_ADMIN / CLUB_ADMIN / Sysadmin
-      if (!hatTeamAdminZugriff(ctx)) {
+      // Ab hier Schreib-/Designer-Endpunkte: User-Scope (Besitzer) oder TEAM_ADMIN / CLUB_ADMIN / Sysadmin
+      if (!darfVerwalten) {
         return {
           status: 403,
           body: {
-            fehler: 'Nur Team- oder Vereinsadministratoren dürfen PDF-Templates verwalten.',
+            fehler: 'Nur Team- oder Vereinsadministratoren dürfen Team-PDF-Templates bearbeiten.',
             code: 'TEAM_ADMIN_REQUIRED',
           },
         };
       }
 
-      // Neues Team-Template erstellen
+      // Neues Template erstellen (Team-Templates starten als Entwurf: published = false)
       if (method === 'POST' && pfad === '/templates') {
-        const sperre = pruefeTeamSchreibzugriff(ctx);
+        const sperre = pruefeSchreibzugriff(ctx, istUserScope);
         if (sperre) return sperre;
 
-        const template = await erstelleTeamTemplate(ctx.db, {
-          clubId: ctx.club.id,
-          teamId: aktiveTeamId,
+        const template = await erstelleTemplate(ctx.db, {
+          ziel,
           userUuid: ctx.user.uuid,
           name: body.name,
           description: body.description,
@@ -344,13 +388,14 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           templateJson: body.templateJson,
           sampleData: body.sampleData,
           basePdfStorageKey: body.basePdfStorageKey,
+          published: body.published,
         });
         return { status: 201, body: { template } };
       }
 
-      // Copy-on-Import aus dem Katalog
+      // Copy-on-Import aus dem Katalog (im User-Scope direkt aktiv, im Team-Scope als Entwurf)
       if (method === 'POST' && pfad === '/templates/import-catalog') {
-        const sperre = pruefeTeamSchreibzugriff(ctx);
+        const sperre = pruefeSchreibzugriff(ctx, istUserScope);
         if (sperre) return sperre;
 
         const sourceId = typeof body.sourceId === 'string' ? body.sourceId.trim() : '';
@@ -366,22 +411,22 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           };
         }
 
-        const template = await importiereKatalogTemplateFuerTeam(
+        const template = await importiereKatalogTemplate(
           ctx.db,
           {
-            clubId: ctx.club.id,
-            teamId: aktiveTeamId,
+            ziel,
             userUuid: ctx.user.uuid,
             sourceId,
             catalogTemplateId,
             customName: body.name,
+            published: body.published,
           },
           deps
         );
         return { status: 201, body: { template } };
       }
 
-      // Presigned Storage-URL für Base-PDF oder Custom-Fonts (storage:team-rw)
+      // Presigned Storage-URL für Base-PDF oder Custom-Fonts (storage:user-rw / storage:team-rw)
       const presignMatch = pfad.match(/^\/templates\/([^/]+)\/storage-presign$/);
       if (method === 'POST' && presignMatch) {
         const templateId = decodeURIComponent(presignMatch[1]);
@@ -391,13 +436,13 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           return {
             status: 503,
             body: {
-              fehler: 'Team-Storage-Broker ist in dieser Instanz nicht verfügbar.',
+              fehler: 'Storage-Broker ist in diesem Scope nicht verfügbar.',
               code: 'STORAGE_UNAVAILABLE',
             },
           };
         }
 
-        const vorhanden = await holeTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId, deps);
+        const vorhanden = await holeTemplate(ctx.db, ziel, templateId, {}, deps);
         if (!vorhanden) {
           return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
         }
@@ -414,7 +459,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           return { status: 200, body: signed };
         }
 
-        const sperre = pruefeTeamSchreibzugriff(ctx);
+        const sperre = pruefeSchreibzugriff(ctx, istUserScope);
         if (sperre) return sperre;
 
         const contentType = typeof body.contentType === 'string' ? body.contentType.trim() : '';
@@ -453,20 +498,19 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         return { status: 200, body: { ...signed, objectPath } };
       }
 
-      // Einzelnes Team-Template aktualisieren / löschen (GET wird oben bereits für STAFF & TEAM_ADMIN behandelt)
+      // Einzelnes Template aktualisieren / löschen
       const tplMatch = pfad.match(/^\/templates\/([^/]+)$/);
       if (tplMatch) {
         const templateId = decodeURIComponent(tplMatch[1]);
 
         if (method === 'PUT' || method === 'PATCH') {
-          const sperre = pruefeTeamSchreibzugriff(ctx);
+          const sperre = pruefeSchreibzugriff(ctx, istUserScope);
           if (sperre) return sperre;
 
-          const template = await aktualisiereTeamTemplate(
+          const template = await aktualisiereTemplate(
             ctx.db,
             {
-              clubId: ctx.club.id,
-              teamId: aktiveTeamId,
+              ziel,
               templateId,
               userUuid: ctx.user.uuid,
               patch: {
@@ -477,6 +521,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
                 templateJson: body.templateJson,
                 sampleData: body.sampleData,
                 basePdfStorageKey: body.basePdfStorageKey,
+                published: body.published,
               },
             },
             deps
@@ -488,10 +533,10 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         }
 
         if (method === 'DELETE') {
-          const sperre = pruefeTeamSchreibzugriff(ctx);
+          const sperre = pruefeSchreibzugriff(ctx, istUserScope);
           if (sperre) return sperre;
 
-          const geloescht = await loescheTeamTemplate(ctx.db, ctx.club.id, aktiveTeamId, templateId);
+          const geloescht = await loescheTemplate(ctx.db, ziel, templateId);
           if (!geloescht) {
             return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
           }
@@ -511,6 +556,10 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
       {
         name: '001_pdfme_schema.sql',
         sql: sql001,
+      },
+      {
+        name: '002_user_scope_and_visibility.sql',
+        sql: sql002,
       },
     ],
     handleRequest,

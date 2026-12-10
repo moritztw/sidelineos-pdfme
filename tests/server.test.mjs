@@ -138,17 +138,26 @@ function erstelleMockDb() {
         return { rows: [], rowCount: ok ? 1 : 0 };
       }
 
-      // ---- team_templates ----
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
-        const row = templates.get(params[2]);
-        return row && row.club_id === params[0] && row.team_id === params[1]
-          ? { rows: [{ ...row }], rowCount: 1 }
-          : { rows: [], rowCount: 0 };
-      }
+      // ---- team_templates (user & team Scope + published) ----
+      const passtWhere = (row, normSql, p) => {
+        const nurFreigegeben = normSql.includes('AND published = TRUE');
+        if (nurFreigegeben && !row.published) return false;
+        if (normSql.includes("scope_type = 'user' AND owner_user_uuid = $1")) {
+          if (row.scope_type !== 'user' || row.owner_user_uuid !== p[0]) return false;
+          if (normSql.includes('AND id = $2')) return row.id === p[1];
+          return true;
+        }
+        if (normSql.includes("scope_type = 'team' AND club_id = $1 AND team_id = $2")) {
+          if (row.scope_type !== 'team' || row.club_id !== p[0] || row.team_id !== p[1]) return false;
+          if (normSql.includes('AND id = $3')) return row.id === p[2];
+          return true;
+        }
+        return false;
+      };
 
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2')) {
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE')) {
         const rows = [...templates.values()]
-          .filter((t) => t.club_id === params[0] && t.team_id === params[1])
+          .filter((t) => passtWhere(t, norm, params))
           .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
           .map((t) => ({ ...t }));
         return { rows, rowCount: rows.length };
@@ -157,8 +166,11 @@ function erstelleMockDb() {
       if (norm.startsWith('INSERT INTO team_templates') && norm.includes('catalog_source_id')) {
         const [
           id,
+          scope_type,
+          owner_user_uuid,
           club_id,
           team_id,
+          published,
           name,
           description,
           category,
@@ -173,8 +185,11 @@ function erstelleMockDb() {
         const now = new Date().toISOString();
         const row = {
           id,
+          scope_type,
+          owner_user_uuid,
           club_id,
           team_id,
+          published: Boolean(published),
           name,
           description,
           category,
@@ -197,8 +212,11 @@ function erstelleMockDb() {
       if (norm.startsWith('INSERT INTO team_templates')) {
         const [
           id,
+          scope_type,
+          owner_user_uuid,
           club_id,
           team_id,
+          published,
           name,
           description,
           category,
@@ -211,8 +229,11 @@ function erstelleMockDb() {
         const now = new Date().toISOString();
         const row = {
           id,
+          scope_type,
+          owner_user_uuid,
           club_id,
           team_id,
+          published: Boolean(published),
           name,
           description,
           category,
@@ -232,23 +253,14 @@ function erstelleMockDb() {
         return { rows: [{ ...row }], rowCount: 1 };
       }
 
-      if (norm.startsWith('UPDATE team_templates SET name = $4')) {
-        const [
-          clubId,
-          teamId,
-          id,
-          name,
-          description,
-          category,
-          domain,
-          tplJson,
-          sampleJson,
-          baseKey,
-          userUuid,
-          updatedAt,
-        ] = params;
+      if (norm.startsWith('UPDATE team_templates SET name =')) {
+        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
+        const offset = istUser ? 2 : 3;
+        const id = params[offset - 1];
         const row = templates.get(id);
-        if (!row || row.club_id !== clubId || row.team_id !== teamId) return { rows: [], rowCount: 0 };
+        if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
+        const [name, description, category, domain, tplJson, sampleJson, baseKey, published, userUuid, updatedAt] =
+          params.slice(offset);
         Object.assign(row, {
           name,
           description,
@@ -257,16 +269,19 @@ function erstelleMockDb() {
           template_json: JSON.parse(tplJson),
           sample_data_json: JSON.parse(sampleJson),
           base_pdf_storage_key: baseKey,
+          published: Boolean(published),
           updated_by: userUuid,
           updated_at: updatedAt,
         });
         return { rows: [{ ...row }], rowCount: 1 };
       }
 
-      if (norm.startsWith('DELETE FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
-        const row = templates.get(params[2]);
-        if (!row || row.club_id !== params[0] || row.team_id !== params[1]) return { rows: [], rowCount: 0 };
-        templates.delete(params[2]);
+      if (norm.startsWith('DELETE FROM team_templates WHERE')) {
+        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
+        const id = params[istUser ? 1 : 2];
+        const row = templates.get(id);
+        if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
+        templates.delete(id);
         return { rows: [], rowCount: 1 };
       }
 
@@ -450,16 +465,16 @@ test('Team-Admin CRUD, Mandantentrennung, Archiv-ReadOnly (409) und Copy-on-Impo
     },
   });
 
-  // Reguläres Team-Mitglied (kein TEAM_ADMIN, kein CLUB_ADMIN, kein Sysadmin) -> 403
-  const memberRes = await plugin.handleRequest(
+  // Benutzer ohne Team-Rolle (kein MEMBER/STAFF/ADMIN) erhält 403
+  const fremdRes = await plugin.handleRequest(
     { method: 'GET', path: '/templates', scope: 'team', params: {}, query: {}, body: {} },
     erstelleKontext(db, {
       user: { ...erstelleKontext(db).user, istSysadmin: false },
-      effektiveTeamRolle: 'MEMBER',
+      effektiveTeamRolle: null,
       clubRolle: 'CLUB_MEMBER',
     })
   );
-  assert.equal(memberRes.status, 403);
+  assert.equal(fremdRes.status, 403);
 
   // Katalog einmal synchronisieren
   await plugin.handleRequest(
@@ -614,22 +629,52 @@ test('Phase 4: POST /templates/:id/render rendert echtes PDF, erlaubt STAFF & Ar
     erstelleKontext(db)
   );
   assert.equal(erstellt.status, 201);
+  assert.equal(erstellt.body.template.published, false, 'Neue Team-Templates müssen als Entwurf (published = false) starten');
   const tplId = erstellt.body.template.id;
 
-  // 1. STAFF darf Templates lesen und rendern (für Playbook-/Attendance-Export), aber nicht ändern/löschen
+  // 1. Vor Freigabe sehen weder STAFF noch MEMBER den Entwurf (leere Liste + 404 beim Render)
   const staffCtx = erstelleKontext(db, {
     user: { ...erstelleKontext(db).user, istSysadmin: false },
     clubRolle: 'CLUB_MEMBER',
     effektiveTeamRolle: 'STAFF',
   });
+  const memberCtx = erstelleKontext(db, {
+    user: { ...erstelleKontext(db).user, uuid: 'u-member', istSysadmin: false },
+    clubRolle: 'CLUB_MEMBER',
+    effektiveTeamRolle: 'MEMBER',
+  });
+
+  const memberEntwurfListe = await plugin.handleRequest(
+    { method: 'GET', path: '/templates', scope: 'team', params: {}, query: {}, body: {} },
+    memberCtx
+  );
+  assert.equal(memberEntwurfListe.status, 200);
+  assert.equal(memberEntwurfListe.body.templates.length, 0);
+  assert.equal(memberEntwurfListe.body.canDesign, false);
+
+  const memberEntwurfRender = await plugin.handleRequest(
+    { method: 'POST', path: `/templates/${tplId}/render`, scope: 'team', params: {}, query: {}, body: {} },
+    memberCtx
+  );
+  assert.equal(memberEntwurfRender.status, 404);
+
+  // 2. Team-Admin gibt Template frei -> ab jetzt sehen & rendern STAFF und MEMBER das Template
+  const freigabeRes = await plugin.handleRequest(
+    { method: 'PATCH', path: `/templates/${tplId}`, scope: 'team', params: {}, query: {}, body: { published: true } },
+    erstelleKontext(db)
+  );
+  assert.equal(freigabeRes.status, 200);
+  assert.equal(freigabeRes.body.template.published, true);
+
   const staffList = await plugin.handleRequest(
     { method: 'GET', path: '/templates', scope: 'team', params: {}, query: {}, body: {} },
     staffCtx
   );
   assert.equal(staffList.status, 200);
+  assert.equal(staffList.body.templates.length, 1);
   assert.equal(staffList.body.isReadOnly, true);
 
-  const staffRender = await plugin.handleRequest(
+  const memberRender = await plugin.handleRequest(
     {
       method: 'POST',
       path: `/templates/${tplId}/render`,
@@ -638,32 +683,27 @@ test('Phase 4: POST /templates/:id/render rendert echtes PDF, erlaubt STAFF & Ar
       query: {},
       body: { inputs: [{ spielzug: 'Y-Cross' }], fileName: 'Mein Playbook 2026!' },
     },
-    staffCtx
+    memberCtx
   );
-  assert.equal(staffRender.status, 200);
-  assert.equal(staffRender.body.mimeType, 'application/pdf');
-  assert.equal(staffRender.body.pageCount, 1);
-  assert.match(staffRender.body.fileName, /^mein-playbook-2026\.pdf$/);
-  const pdfBuf = Buffer.from(staffRender.body.pdfBase64, 'base64');
+  assert.equal(memberRender.status, 200);
+  assert.equal(memberRender.body.mimeType, 'application/pdf');
+  assert.equal(memberRender.body.pageCount, 1);
+  assert.match(memberRender.body.fileName, /^mein-playbook-2026\.pdf$/);
+  const pdfBuf = Buffer.from(memberRender.body.pdfBase64, 'base64');
   assert.equal(pdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
-  assert.equal(pdfBuf.byteLength, staffRender.body.byteLength);
+  assert.equal(pdfBuf.byteLength, memberRender.body.byteLength);
 
-  const staffWrite = await plugin.handleRequest(
+  // MEMBER/STAFF dürfen weder bearbeiten, löschen noch Katalog durchsuchen (403)
+  const memberWrite = await plugin.handleRequest(
     { method: 'DELETE', path: `/templates/${tplId}`, scope: 'team', params: {}, query: {}, body: {} },
-    staffCtx
+    memberCtx
   );
-  assert.equal(staffWrite.status, 403);
-
-  // 2. Reguläres Team-Mitglied (MEMBER) erhält 403 beim Rendern
-  const memberRender = await plugin.handleRequest(
-    { method: 'POST', path: `/templates/${tplId}/render`, scope: 'team', params: {}, query: {}, body: {} },
-    erstelleKontext(db, {
-      user: { ...erstelleKontext(db).user, istSysadmin: false },
-      clubRolle: 'CLUB_MEMBER',
-      effektiveTeamRolle: 'MEMBER',
-    })
+  assert.equal(memberWrite.status, 403);
+  const memberKatalog = await plugin.handleRequest(
+    { method: 'GET', path: '/catalog-templates', scope: 'team', params: {}, query: {}, body: {} },
+    memberCtx
   );
-  assert.equal(memberRender.status, 403);
+  assert.equal(memberKatalog.status, 403);
 
   // 3. Archiviertes Team darf weiter PDFs exportieren (reine Lese-Operation)
   const archivRender = await plugin.handleRequest(
@@ -702,11 +742,110 @@ test('Phase 4: POST /templates/:id/render rendert echtes PDF, erlaubt STAFF & Ar
   assert.equal(fremdRender.status, 404);
 });
 
-test('dist/server.js enthält eingebettete Migration 001_pdfme_schema.sql ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
+test('Issue #1: Persönlicher User-Scope (/me/*) bietet vollen Designer-/Katalog-/Export-Zugriff mit strikter Nutzer-Isolation', async () => {
+  const db = erstelleMockDb();
+  const catalogRaw = await fs.readFile(path.join(CATALOG_REPO_DIR, 'catalog.json'), 'utf8');
+  const playbookRaw = await fs.readFile(
+    path.join(CATALOG_REPO_DIR, 'templates/playbook-page/template.json'),
+    'utf8'
+  );
+  const playbookSample = await fs.readFile(
+    path.join(CATALOG_REPO_DIR, 'templates/playbook-page/sample-data.json'),
+    'utf8'
+  );
+
+  const plugin = erstellePdfmeBackendPlugin({
+    dnsLookup: PUBLIC_DNS,
+    fetchFn: async (url) => {
+      const u = String(url);
+      if (u.endsWith('/catalog.json')) return new Response(catalogRaw, { status: 200 });
+      if (u.endsWith('/templates/playbook-page/template.json')) return new Response(playbookRaw, { status: 200 });
+      if (u.endsWith('/templates/playbook-page/sample-data.json')) return new Response(playbookSample, { status: 200 });
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+
+  // Sysadmin synchronisiert Katalog einmal
+  await plugin.handleRequest(
+    { method: 'POST', path: '/catalog-sources/official/sync', scope: 'system', params: {}, query: {}, body: {} },
+    erstelleKontext(db)
+  );
+
+  const userACtx = erstelleKontext(db, {
+    club: null,
+    team: null,
+    clubRolle: null,
+    effektiveTeamRolle: null,
+    user: { ...erstelleKontext(db).user, uuid: 'user-a', benutzername: 'alice', istSysadmin: false },
+  });
+  const userBCtx = erstelleKontext(db, {
+    club: null,
+    team: null,
+    clubRolle: null,
+    effektiveTeamRolle: null,
+    user: { ...erstelleKontext(db).user, uuid: 'user-b', benutzername: 'bob', istSysadmin: false },
+  });
+
+  // User A darf ohne Verein/Team Katalog durchsuchen, importieren, bearbeiten & rendern
+  const kat = await plugin.handleRequest(
+    { method: 'GET', path: '/catalog-templates', scope: 'user', params: {}, query: {}, body: {} },
+    userACtx
+  );
+  assert.equal(kat.status, 200);
+  assert.equal(kat.body.templates.length, 3);
+
+  const imp = await plugin.handleRequest(
+    {
+      method: 'POST',
+      path: '/templates/import-catalog',
+      scope: 'user',
+      params: {},
+      query: {},
+      body: { sourceId: 'official', catalogTemplateId: 'playbook-page' },
+    },
+    userACtx
+  );
+  assert.equal(imp.status, 201);
+  assert.equal(imp.body.template.scopeType, 'user');
+  assert.equal(imp.body.template.ownerUserUuid, 'user-a');
+  assert.equal(imp.body.template.published, true);
+  const userTplId = imp.body.template.id;
+
+  const userRender = await plugin.handleRequest(
+    { method: 'POST', path: `/templates/${userTplId}/render`, scope: 'user', params: {}, query: {}, body: {} },
+    userACtx
+  );
+  assert.equal(userRender.status, 200);
+  assert.equal(Buffer.from(userRender.body.pdfBase64, 'base64').subarray(0, 5).toString('ascii'), '%PDF-');
+
+  // Strikte Nutzer-Isolation: User B sieht/rendert/löscht User A's Vorlage nicht
+  const bobList = await plugin.handleRequest(
+    { method: 'GET', path: '/templates', scope: 'user', params: {}, query: {}, body: {} },
+    userBCtx
+  );
+  assert.equal(bobList.status, 200);
+  assert.equal(bobList.body.templates.length, 0);
+
+  const bobRender = await plugin.handleRequest(
+    { method: 'POST', path: `/templates/${userTplId}/render`, scope: 'user', params: {}, query: {}, body: {} },
+    userBCtx
+  );
+  assert.equal(bobRender.status, 404);
+
+  const bobDelete = await plugin.handleRequest(
+    { method: 'DELETE', path: `/templates/${userTplId}`, scope: 'user', params: {}, query: {}, body: {} },
+    userBCtx
+  );
+  assert.equal(bobDelete.status, 404);
+});
+
+test('dist/server.js enthält eingebettete Migrationen 001 & 002 ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
   const serverBundle = await fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8');
   assert.doesNotMatch(serverBundle, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS catalog_sources/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS team_templates/);
+  assert.match(serverBundle, /owner_user_uuid/);
+  assert.match(serverBundle, /chk_team_templates_scope_target/);
   assert.match(serverBundle, /\bbackendPlugin\b/);
   assert.equal(
     crypto.createHash('sha256').update(serverBundle).digest('hex').length,

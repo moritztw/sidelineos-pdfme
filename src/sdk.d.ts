@@ -7,7 +7,11 @@ declare module '@sidelineos/plugin-sdk' {
   export type TeamRolle = 'TEAM_ADMIN' | 'STAFF' | 'MEMBER';
   export type MitgliedschaftStatus = 'ACTIVE' | 'PENDING' | 'SUSPENDED';
   export type TeamStatus = 'ACTIVE' | 'ARCHIVED';
-  export type ScopeTyp = 'club' | 'team';
+  export type ScopeTyp = 'user' | 'club' | 'team';
+  export interface ActiveScope {
+    type: ScopeTyp;
+    id: string;
+  }
   export type NotificationPrioritaet = 'info' | 'warning' | 'urgent';
 
   export const SIDELINE_SDK_VERSION: '2.0';
@@ -133,12 +137,15 @@ declare module '@sidelineos/plugin-sdk' {
 
   export type StandardPluginPermission =
     | 'db:plugin-schema'
+    | 'storage:user-rw'
     | 'storage:team-rw'
     | 'storage:club-rw'
     | 'notifications:send'
     | 'notifications:channel'
     | 'share:public-links'
     | 'theme:presets'
+    | 'ui:home-widget'
+    | 'ui:profile-tab'
     | 'ui:account-panel'
     | 'ui:club-panel'
     | 'ui:system-panel';
@@ -160,7 +167,7 @@ declare module '@sidelineos/plugin-sdk' {
   ): permission is PrivilegiertePluginPermission;
 
   export type PluginSurfaceTyp = 'app' | 'headless' | 'system';
-  export type PluginScopeEbene = 'club' | 'team' | 'global';
+  export type PluginScopeEbene = 'user' | 'club' | 'team' | 'global';
   export type SettingsPanelZiel = 'account' | 'club' | 'system';
 
   export interface PluginSidebarItem {
@@ -193,6 +200,8 @@ declare module '@sidelineos/plugin-sdk' {
     scopes: PluginScopeEbene[];
     sidebarGroups?: PluginSidebarGroup[];
     settingsPanels?: PluginSettingsPanelDef[];
+    defaultSidebarCollapsed?: boolean;
+    layout?: 'standard' | 'wide';
   }
 
   export interface PluginManifest {
@@ -490,6 +499,7 @@ declare module '@sidelineos/plugin-sdk' {
 
   export interface PluginLaufzeitKontext {
     pluginId: PluginId;
+    activeScope?: ActiveScope;
     club: ClubKontext | null;
     team: TeamKontext | null;
     isReadOnly: boolean;
@@ -542,7 +552,7 @@ declare module '@sidelineos/plugin-sdk' {
   export interface PluginBackendAnfrage {
     method: string;
     path: string;
-    scope: 'team' | 'club' | 'system';
+    scope: 'user' | 'team' | 'club' | 'system';
     params: Record<string, string>;
     query: Record<string, unknown>;
     body: unknown;
@@ -562,6 +572,7 @@ declare module '@sidelineos/plugin-sdk' {
     coreAdmin?: PluginCoreAdminScope;
     user: BenutzerKonto;
     locale: UnterstuetzteSprache;
+    activeScope?: ActiveScope;
     club: ClubKontext | null;
     team: TeamKontext | null;
     isReadOnly: boolean;

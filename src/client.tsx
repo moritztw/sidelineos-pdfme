@@ -1,10 +1,12 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import {
   definierePlugin,
+  type PluginAnsichtProps,
   type PluginManifest,
   type PluginSettingsPanelProps,
 } from '@sidelineos/plugin-sdk';
 import manifest from '../plugin.json';
+import { PdfmeAppView } from './client/PdfmeAppView.tsx';
 import { SystemCatalogPanel } from './client/SystemCatalogPanel.tsx';
 import { TeamTemplatesPanel } from './client/TeamTemplatesPanel.tsx';
 
@@ -40,6 +42,14 @@ class PluginFehlerGrenze extends Component<
   }
 }
 
+function PdfmeHauptAnsicht(props: PluginAnsichtProps) {
+  return (
+    <PluginFehlerGrenze>
+      <PdfmeAppView {...props} />
+    </PluginFehlerGrenze>
+  );
+}
+
 function PdfmeSettingsPanel(props: PluginSettingsPanelProps) {
   return (
     <PluginFehlerGrenze>
@@ -54,5 +64,6 @@ function PdfmeSettingsPanel(props: PluginSettingsPanelProps) {
 
 export default definierePlugin({
   manifest: manifest as PluginManifest,
+  HauptAnsicht: PdfmeHauptAnsicht,
   SettingsPanel: PdfmeSettingsPanel,
 });

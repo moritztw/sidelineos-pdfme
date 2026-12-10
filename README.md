@@ -1,18 +1,21 @@
 # sidelineos-pdfme
 
-Team-spezifischer PDF-Template-Designer, Katalog-Synchronisation und Server-/Client-PDF-Renderer auf Basis von **pdfme `6.2.8`** für **[SidelineOS-Core v0.2.0](https://github.com/moritztw/SidelineOS-core)** (`@sidelineos/plugin-sdk` 2.0).
+Multi-Scope PDF-Template-Designer, Ausfüll-Modus, Katalog-Synchronisation und Server-/Client-PDF-Renderer auf Basis von **pdfme `6.2.8`** für **[SidelineOS-Core (`dev` / SDK 2.0)](https://github.com/moritztw/SidelineOS-core/tree/dev)**.
 
 ---
 
-## Überblick & Architektur
+## Überblick & Rollenmodell
 
-- **Exaktes Version-Pinning (`6.2.8`):** `@pdfme/common`, `@pdfme/generator`, `@pdfme/schemas` und `@pdfme/ui` sind ohne `^`/`~` in `package.json` fixiert und direkt in `dist/client.js` sowie `dist/server.js` gebündelt.
-- **Gescopte Styles (`dist/client.css`):** Tailwind-Utilities werden beim Build über `@tailwindcss/node` + `@tailwindcss/oxide` strikt auf `.sideline-pdfme-root` gescopt und nutzen direkt die Theme-Variablen (`--sl-*`) von SidelineOS-Core.
-- **Autarkes Einzel-Bundle (`dist/client.js`):** Kein Code-Splitting mit externen Chunks — voll kompatibel mit `.tar.gz`-Releases (`SidelineOS-plugin-store`) und `SidelineOS-dev-git-tools`.
-- **Mandantentrennung & Rollen:** Alle Team-Templates sind strikt nach `club_id` + `team_id` getrennt. Archivierte Teams wechseln automatisch in den Schreibschutz (`Viewer`-Modus), behalten aber Export- und Vorschau-Rechte.
-- **Navigation (`surface: "system"`):**
-  - `/admin/club/pdfme-templates` (`ui:club-panel`, `requiredTeamRoles: ["TEAM_ADMIN"]`) — Team-Templates verwalten, Katalog-Vorlagen per Copy-on-Import übernehmen, visuell bearbeiten (`Designer` / Vollbild / JSON-Testdaten / Client- & Server-PDF-Vorschau).
-  - `/admin/system/pdfme-catalog` (`ui:system-panel`) — Systemweite HTTPS-Katalog-Quellen verwalten, manuell synchronisieren (`ETag`/`304`, TTL-Cache).
+- **Persönlicher Bereich (`user:<id>` über `/me/*`):** Voller Zugriff auf **Template-Designer**, **Katalog-Import** (`sidelineos-pdfme-catalog`) und **Dokumenten-Erstellung** für eigene, strikt nutzerisolierte Vorlagen (`storage:user-rw`).
+- **Team-/Vereins-Bereich (`team:<id>` / `club:<id>`):**
+  - **`TEAM_ADMIN` / `CLUB_ADMIN` / Sysadmin:** Dürfen Team-Templates erstellen, bearbeiten, aus dem Katalog importieren und gezielt freigeben. Neu angelegte oder importierte Team-Templates starten als **Entwurf** (`published = false`) und werden erst nach expliziter Freigabe fürs Team sichtbar.
+  - **Reguläre Team-Mitglieder (`MEMBER` / `STAFF`):** Sehen ausschließlich freigegebene Team-Templates im geschützten **Ausfüll- & Export-Modus** (`@pdfme/ui` `Form`) und können fertige PDFs generieren — ohne Zugriff auf Designer, Entwürfe oder Katalog-Import.
+- **Exaktes Version-Pinning (`6.2.8`):** `@pdfme/common`, `@pdfme/generator`, `@pdfme/schemas` und `@pdfme/ui` sind ohne `^`/`~` in `package.json` fixiert und autark in `dist/client.js` / `dist/server.js` gebündelt.
+- **Gescopte Styles (`dist/client.css`):** Tailwind-Utilities werden beim Build strikt auf `.sideline-pdfme-root` gescopt und nutzen direkt die Theme-Tokens (`--sl-*`) von SidelineOS-Core.
+- **Navigation (`surface: "app"`, `scopes: ["user", "club", "team"]`):**
+  - **HauptAnsicht (Start-Hub):** Direkt im persönlichen Bereich und in aktivierten Teams/Vereinen verfügbar (rollengesteuert zwischen Ausfüll-Modus und Designer).
+  - `/admin/club/pdfme-templates` (`ui:club-panel`, `requiredTeamRoles: ["TEAM_ADMIN"]`) — Direktzugriff auf die Team-Template-Verwaltung.
+  - `/admin/system/pdfme-catalog` (`ui:system-panel`) — Systemweite HTTPS-Katalog-Quellen (`ETag`/`304`, TTL-Cache).
 
 ---
 
@@ -20,9 +23,9 @@ Team-spezifischer PDF-Template-Designer, Katalog-Synchronisation und Server-/Cli
 
 ### Option A: Über GitHub-Release (`.tar.gz` / Plugin-Store)
 
-1. Release-Tag setzen (z. B. `git tag v0.2.0 && git push origin v0.2.0`).
-2. Der Workflow `.github/workflows/release.yml` führt `npm run check:release` aus und veröffentlicht `pdfme.tar.gz`, `pdfme.tar.gz.sha256` und `plugin.json`.
-3. Im SidelineOS-System-Admin-Panel über Plugin-Store oder direkten Release-Upload installieren und für die gewünschten Vereine/Teams aktivieren.
+1. Release-Tag setzen (z. B. `git tag v0.3.0 && git push origin v0.3.0`).
+2. `.github/workflows/release.yml` führt `npm run check:release` aus und veröffentlicht `pdfme.tar.gz`, `pdfme.tar.gz.sha256` und `plugin.json`.
+3. Im SidelineOS-System-Admin-Panel installieren und für die gewünschten Vereine/Teams bzw. im persönlichen Bereich aktivieren.
 
 ### Option B: Über `SidelineOS-dev-git-tools` (Git-Build)
 
@@ -30,26 +33,27 @@ Repository-URL `https://github.com/moritztw/sidelineos-pdfme` im Core-Modul **Gi
 
 ---
 
-## API-Referenz (für andere SidelineOS-Module)
+## API-Referenz (auch für andere Plugins wie `playbook`, `attendance`)
 
-Alle Team-Routen laufen unter dem Plugin-Prefix von SidelineOS-Core:
-- Team-Scope: `/api/v2/plugins/pdfme/clubs/:clubId/teams/:teamId/...`
-- Club-Scope (z. B. Admin-Panel): `/api/v2/plugins/pdfme/clubs/:clubId/...?teamId=<TEAM_ID>`
+Routen unter dem Core-Plugin-Prefix:
+- Persönlicher Scope: `/api/v2/plugins/pdfme/me/...`
+- Team-Scope: `/api/v2/plugins/pdfme/teams/:teamId/...`
+- Club-Scope: `/api/v2/plugins/pdfme/clubs/:clubId/...?teamId=<TEAM_ID>`
 - System-Scope: `/api/v2/plugins/pdfme/system/...`
 
-### Team- & Export-Endpunkte
+### User-, Team- & Service-Endpunkte
 
-| Methode | Pfad | Rollen | Beschreibung |
+| Methode | Pfad | Berechtigung | Beschreibung |
 | --- | --- | --- | --- |
-| `GET` | `/templates` | `TEAM_ADMIN`, `STAFF`, `CLUB_ADMIN`, Sysadmin | Listet alle Templates des Teams inkl. `isReadOnly`. |
-| `GET` | `/templates/:id` | `TEAM_ADMIN`, `STAFF`, `CLUB_ADMIN`, Sysadmin | Lädt ein einzelnes Team-Template inkl. `templateJson` und `sampleData`. |
-| `POST` | `/templates/:id/render` | `TEAM_ADMIN`, `STAFF`, `CLUB_ADMIN`, Sysadmin | Rendert das Template serverseitig als PDF (`application/pdf`, Base64). Auch bei archivierten Teams erlaubt. |
-| `POST` | `/templates` | `TEAM_ADMIN`, `CLUB_ADMIN`, Sysadmin | Legt ein neues Team-Template an (`409` bei archiviertem Team). |
-| `POST` | `/templates/import-catalog` | `TEAM_ADMIN`, `CLUB_ADMIN`, Sysadmin | Kopiert eine Katalog-Vorlage nach SHA-256-Prüfung als eigene Team-Vorlage. |
-| `PUT` / `PATCH` | `/templates/:id` | `TEAM_ADMIN`, `CLUB_ADMIN`, Sysadmin | Aktualisiert Metadaten, Layout (`templateJson`) oder Testdaten (`sampleData`). |
-| `DELETE` | `/templates/:id` | `TEAM_ADMIN`, `CLUB_ADMIN`, Sysadmin | Löscht ein Team-Template. |
-| `POST` | `/templates/:id/storage-presign` | `TEAM_ADMIN`, `CLUB_ADMIN`, Sysadmin | Erstellt signierte Upload-/Download-URLs für Base-PDFs oder Custom-Fonts (`storage:team-rw`). |
-| `GET` | `/catalog-templates` | `TEAM_ADMIN`, `CLUB_ADMIN`, Sysadmin | Liefert zwischengespeicherte Vorlagen aller aktiven Katalog-Quellen. |
+| `GET` | `/templates` | `user` (eigene) · Team: alle Rollen (`MEMBER`/`STAFF` nur `published = true`, Admins alle) | Listet Templates inkl. `isReadOnly`, `canDesign`, `scopeType`. |
+| `GET` | `/templates/:id` | wie oben | Lädt ein einzelnes Template inkl. `templateJson` und `sampleData`. |
+| `POST` | `/templates/:id/render` | wie oben | Rendert das Template serverseitig als PDF (`application/pdf`, Base64). |
+| `POST` | `/templates` | `user` · Team: nur `TEAM_ADMIN`/`CLUB_ADMIN`/Sysadmin | Legt ein neues Template an (im Team standardmäßig `published: false`). |
+| `POST` | `/templates/import-catalog` | `user` · Team: nur Admins | Copy-on-Import nach SHA-256-Prüfung (im Team als Entwurf). |
+| `PUT` / `PATCH` | `/templates/:id` | `user` · Team: nur Admins | Aktualisiert Metadaten, Layout, Testdaten oder `published`-Freigabestatus. |
+| `DELETE` | `/templates/:id` | `user` · Team: nur Admins | Löscht ein Template. |
+| `POST` | `/templates/:id/storage-presign` | `user` · Team: nur Admins | Signierte Upload-/Download-URLs für Base-PDFs/Fonts (`storage:user-rw` / `storage:team-rw`). |
+| `GET` | `/catalog-templates` | `user` · Team: nur Admins | Zwischengespeicherte Vorlagen aller aktiven Katalog-Quellen. |
 
 #### Beispiel: Serverseitiges PDF-Rendering (`POST /templates/:id/render`)
 
@@ -62,17 +66,20 @@ Alle Team-Routen laufen unter dem Plugin-Prefix von SidelineOS-Core:
   "fileName": "playbook-seniors"
 }
 ```
-- Fehlt `inputs`, nutzt der Server automatisch die gespeicherten `sampleData` bzw. Platzhalterwerte aus dem Template.
+- Fehlt `inputs`, nutzt der Server automatisch `sampleData` bzw. Platzhalterwerte.
 - **Limits:** Maximal 50 Datensätze pro Aufruf, maximal 2 MiB JSON-Nutzdaten.
 
 **Response (`200 OK`):**
 ```json
 {
+  "templateId": "tpl-abc123",
+  "templateName": "Playbook-Einzelseite",
   "fileName": "playbook-seniors.pdf",
   "mimeType": "application/pdf",
   "byteLength": 14820,
   "pageCount": 1,
-  "pdfBase64": "JVBERi0xLjcK..."
+  "pdfBase64": "JVBERi0xLjcK...",
+  "generatedAt": "2026-12-10T12:00:00.000Z"
 }
 ```
 
@@ -80,11 +87,9 @@ Alle Team-Routen laufen unter dem Plugin-Prefix von SidelineOS-Core:
 
 | Methode | Pfad | Beschreibung |
 | --- | --- | --- |
-| `GET` | `/catalog-sources` | Alle registrierten Katalog-Quellen inkl. Sync-Metadaten. |
-| `POST` | `/catalog-sources` | Neue eigene HTTPS-Katalog-Quelle anlegen. |
-| `PATCH` | `/catalog-sources/:id` | Name, URL, Aktivierungsstatus oder Cache-TTL (`5–1440` Min.) ändern. |
-| `DELETE` | `/catalog-sources/:id` | Eigene Quelle entfernen (offizielle Standard-Quelle geschützt). |
-| `POST` | `/catalog-sources/:id/sync` | Einzelne Quelle abrufen (`If-None-Match` / `304 Not Modified`). |
+| `GET` / `POST` | `/catalog-sources` | Katalog-Quellen auflisten oder neue HTTPS-Quelle anlegen. |
+| `PATCH` / `DELETE` | `/catalog-sources/:id` | Quelle bearbeiten oder löschen (offizielle Quelle geschützt). |
+| `POST` | `/catalog-sources/:id/sync` | Einzelne Quelle abrufen (`If-None-Match` / `304`). |
 | `POST` | `/catalog-sources/sync-all` | Alle aktiven Quellen synchronisieren. |
 | `GET` | `/catalog-templates` | Alle zwischengespeicherten Katalog-Vorlagen auflisten. |
 
@@ -92,33 +97,26 @@ Alle Team-Routen laufen unter dem Plugin-Prefix von SidelineOS-Core:
 
 ## Externes Katalog-Repository (`sidelineos-pdfme-catalog`)
 
-Im Unterordner `catalog-repo/` liegt ein direkt kopierbares Starter-Repository inkl.:
-- `catalog.json` und drei geprüften Grundstamm-Vorlagen (`roster-default`, `gameday-sheet`, `playbook-page`)
-- `scripts/validate-catalog.mjs` (Schema-, SHA-256- und PDF-Render-Prüfung)
-- `.github/workflows/validate.yml` (automatische CI-Validierung)
-- `AI_HANDSHAKE.md` (Anleitung zur automatisierten Erstellung neuer Vorlagen)
+Im Unterordner `catalog-repo/` liegt ein kopierbares Starter-Repository inkl. `catalog.json`, 3 geprüften Grundstamm-Vorlagen, `scripts/validate-catalog.mjs`, GitHub-CI-Workflow und `AI_HANDSHAKE.md`.
 
 ---
 
 ## Kontrolliertes Update der `pdfme`-Version
 
-1. In `package.json` alle vier Pakete (`@pdfme/common`, `@pdfme/generator`, `@pdfme/schemas`, `@pdfme/ui`) auf dieselbe exakte Zielversion ohne `^`/`~` setzen.
-2. In `tests/plugin.test.mjs` die erwartete gepinnte Version entsprechend anpassen.
-3. `npm install --legacy-peer-deps && npm run check:release` ausführen und im lokalen Dev-Server (`npm run dev`) prüfen.
-4. Neue Plugin-Version in `plugin.json` + `package.json` setzen und als Git-Tag veröffentlichen.
+1. In `package.json` alle vier Pakete (`@pdfme/common`, `@pdfme/generator`, `@pdfme/schemas`, `@pdfme/ui`) exakt ohne `^`/`~` auf dieselbe Zielversion setzen.
+2. In `tests/plugin.test.mjs` die erwartete gepinnte Version anpassen.
+3. `npm install --legacy-peer-deps && npm run check:release` ausführen und im Dev-Server (`npm run dev`) prüfen.
 
 ---
 
 ## Vorlage für `SidelineOS-plugin-catalog`
-
-Nach Veröffentlichung des GitHub-Releases `v0.2.0` die `<SHA256>` aus `build-release/pdfme.tar.gz.sha256` übernehmen:
 
 ```json
 {
   "id": "pdfme",
   "name": "PDF-Templates (pdfme)",
   "kurzbeschreibung": "Team-spezifischer PDF-Template-Designer auf Basis von pdfme mit nachladbarem Katalog.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "sdkVersion": "2.0",
   "minCoreVersion": "0.2.0",
   "author": "moritztw",
@@ -126,11 +124,12 @@ Nach Veröffentlichung des GitHub-Releases `v0.2.0` die `<SHA256>` aus `build-re
   "icon": "layers",
   "permissions": [
     "db:plugin-schema",
+    "storage:user-rw",
     "storage:team-rw",
     "ui:club-panel",
     "ui:system-panel"
   ],
-  "downloadUrl": "https://github.com/moritztw/sidelineos-pdfme/releases/download/v0.2.0/pdfme.tar.gz",
+  "downloadUrl": "https://github.com/moritztw/sidelineos-pdfme/releases/download/v0.3.0/pdfme.tar.gz",
   "sha256": "<SHA256_AUS_PDFME_TAR_GZ_SHA256>"
 }
 ```
@@ -141,7 +140,7 @@ Nach Veröffentlichung des GitHub-Releases `v0.2.0` die `<SHA256>` aus `build-re
 
 ```bash
 npm install --legacy-peer-deps
-npm run dev            # Lokale SidelineOS-Host-Vorschau (Port 3000)
+npm run dev            # Lokale SidelineOS-Host-Vorschau inkl. Multi-Scope & Rollen-Wechsler (Port 3000)
 npm run lint           # TypeScript-Prüfung (tsc --noEmit)
 npm test               # Build + Katalog-Validierung + alle automatisierten Tests
 npm run pack:plugin    # Erzeugt build-release/pdfme.tar.gz + .sha256 + plugin.json

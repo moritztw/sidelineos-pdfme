@@ -128,26 +128,37 @@ function erstelleInMemoryDb() {
       if (norm.startsWith('DELETE FROM catalog_sources WHERE id = $1')) {
         return { rows: [], rowCount: sources.delete(params[0]) ? 1 : 0 };
       }
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
-        const row = templates.get(params[2]);
-        return row && row.club_id === params[0] && row.team_id === params[1]
-          ? { rows: [{ ...row }], rowCount: 1 }
-          : { rows: [], rowCount: 0 };
-      }
-      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE club_id = $1 AND team_id = $2')) {
+      const passtWhere = (row, normSql, p) => {
+        if (normSql.includes('AND published = TRUE') && !row.published) return false;
+        if (normSql.includes("scope_type = 'user' AND owner_user_uuid = $1")) {
+          if (row.scope_type !== 'user' || row.owner_user_uuid !== p[0]) return false;
+          if (normSql.includes('AND id = $2')) return row.id === p[1];
+          return true;
+        }
+        if (normSql.includes("scope_type = 'team' AND club_id = $1 AND team_id = $2")) {
+          if (row.scope_type !== 'team' || row.club_id !== p[0] || row.team_id !== p[1]) return false;
+          if (normSql.includes('AND id = $3')) return row.id === p[2];
+          return true;
+        }
+        return false;
+      };
+      if (norm.startsWith('SELECT') && norm.includes('FROM team_templates WHERE')) {
         const rows = [...templates.values()]
-          .filter((t) => t.club_id === params[0] && t.team_id === params[1])
+          .filter((t) => passtWhere(t, norm, params))
           .map((t) => ({ ...t }));
         return { rows, rowCount: rows.length };
       }
       if (norm.startsWith('INSERT INTO team_templates') && norm.includes('catalog_source_id')) {
-        const [id, club_id, team_id, name, description, category, domain, tplJson, sampleJson, cs, ct, cv, userUuid] =
+        const [id, scope_type, owner_user_uuid, club_id, team_id, published, name, description, category, domain, tplJson, sampleJson, cs, ct, cv, userUuid] =
           params;
         const now = new Date().toISOString();
         const row = {
           id,
+          scope_type,
+          owner_user_uuid,
           club_id,
           team_id,
+          published: Boolean(published),
           name,
           description,
           category,
@@ -167,13 +178,16 @@ function erstelleInMemoryDb() {
         return { rows: [{ ...row }], rowCount: 1 };
       }
       if (norm.startsWith('INSERT INTO team_templates')) {
-        const [id, club_id, team_id, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid] =
+        const [id, scope_type, owner_user_uuid, club_id, team_id, published, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid] =
           params;
         const now = new Date().toISOString();
         const row = {
           id,
+          scope_type,
+          owner_user_uuid,
           club_id,
           team_id,
+          published: Boolean(published),
           name,
           description,
           category,
@@ -192,11 +206,14 @@ function erstelleInMemoryDb() {
         templates.set(id, row);
         return { rows: [{ ...row }], rowCount: 1 };
       }
-      if (norm.startsWith('UPDATE team_templates SET name = $4')) {
-        const [clubId, teamId, id, name, description, category, domain, tplJson, sampleJson, baseKey, userUuid, updatedAt] =
-          params;
+      if (norm.startsWith('UPDATE team_templates SET name =')) {
+        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
+        const offset = istUser ? 2 : 3;
+        const id = params[offset - 1];
         const row = templates.get(id);
-        if (!row || row.club_id !== clubId || row.team_id !== teamId) return { rows: [], rowCount: 0 };
+        if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
+        const [name, description, category, domain, tplJson, sampleJson, baseKey, published, userUuid, updatedAt] =
+          params.slice(offset);
         Object.assign(row, {
           name,
           description,
@@ -205,15 +222,18 @@ function erstelleInMemoryDb() {
           template_json: JSON.parse(tplJson),
           sample_data_json: JSON.parse(sampleJson),
           base_pdf_storage_key: baseKey,
+          published: Boolean(published),
           updated_by: userUuid,
           updated_at: updatedAt,
         });
         return { rows: [{ ...row }], rowCount: 1 };
       }
-      if (norm.startsWith('DELETE FROM team_templates WHERE club_id = $1 AND team_id = $2 AND id = $3')) {
-        const row = templates.get(params[2]);
-        if (!row || row.club_id !== params[0] || row.team_id !== params[1]) return { rows: [], rowCount: 0 };
-        templates.delete(params[2]);
+      if (norm.startsWith('DELETE FROM team_templates WHERE')) {
+        const istUser = norm.includes("scope_type = 'user' AND owner_user_uuid = $1");
+        const id = params[istUser ? 1 : 2];
+        const row = templates.get(id);
+        if (!row || !passtWhere(row, norm, params)) return { rows: [], rowCount: 0 };
+        templates.delete(id);
         return { rows: [], rowCount: 1 };
       }
       throw new Error(`Unbekannte Test-SQL: ${norm}`);
@@ -436,22 +456,57 @@ test('previewBackendAdapter liefert vollständigen System- und Team-Flow für di
   };
 
   const sysFetch = store.erstelleApiFetch({ scope: 'system', club, team, user });
-  const teamFetch = store.erstelleApiFetch({ scope: 'club', club, team, user });
+  const teamAdminFetch = store.erstelleApiFetch({
+    scope: 'team',
+    club,
+    team,
+    user,
+    clubRolle: 'CLUB_ADMIN',
+    effektiveTeamRolle: 'TEAM_ADMIN',
+  });
+  const teamMemberFetch = store.erstelleApiFetch({
+    scope: 'team',
+    club,
+    team,
+    user: { ...user, uuid: 'u-member', istSysadmin: false },
+    clubRolle: 'CLUB_MEMBER',
+    effektiveTeamRolle: 'MEMBER',
+  });
+  const userFetch = store.erstelleApiFetch({
+    scope: 'user',
+    club: null,
+    team: null,
+    user: { ...user, uuid: 'user-coach-1', istSysadmin: false },
+  });
 
   const quellen = await ladeKatalogQuellen(sysFetch);
   assert.equal(quellen.length, 1);
   assert.equal(quellen[0].templateCount, 3);
 
-  const importiert = await importiereKatalogTemplateApi(teamFetch, {
+  // Team-Admin sieht freigegebene Vorlage + Entwurf (2), Member sieht nur freigegebene (1)
+  const adminVorher = await ladeTeamTemplatesApi(teamAdminFetch);
+  const memberVorher = await ladeTeamTemplatesApi(teamMemberFetch);
+  assert.equal(adminVorher.templates.length, 2);
+  assert.equal(memberVorher.templates.length, 1);
+
+  const importiert = await importiereKatalogTemplateApi(teamAdminFetch, {
     sourceId: 'official',
     catalogTemplateId: 'playbook-page',
   });
   assert.equal(importiert.category, 'playbook');
+  assert.equal(importiert.published, false);
 
-  const liste = await ladeTeamTemplatesApi(teamFetch);
-  assert.equal(liste.templates.length, 2);
+  // Nach Freigabe sieht Member auch die neu importierte Vorlage
+  await aktualisiereTeamTemplateApi(teamAdminFetch, importiert.id, { published: true });
+  const memberNachher = await ladeTeamTemplatesApi(teamMemberFetch);
+  assert.equal(memberNachher.templates.length, 2);
 
-  const previewRender = await rendereTemplateUeberServerApi(teamFetch, importiert.id, {
+  // Persönlicher Bereich liefert eigene Vorlagen unabhängig vom Team
+  const userListe = await ladeTeamTemplatesApi(userFetch);
+  assert.equal(userListe.templates.length, 1);
+  assert.equal(userListe.templates[0].scopeType, 'user');
+
+  const previewRender = await rendereTemplateUeberServerApi(teamMemberFetch, importiert.id, {
     fileName: 'playbook-vorschau',
   });
   assert.equal(previewRender.mimeType, 'application/pdf');

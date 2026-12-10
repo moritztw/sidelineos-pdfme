@@ -12,21 +12,26 @@ const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 
 const GUELTIGE_PERMISSIONS = new Set([
   'db:plugin-schema',
+  'storage:user-rw',
   'storage:team-rw',
   'storage:club-rw',
   'notifications:send',
   'notifications:channel',
   'share:public-links',
   'theme:presets',
+  'ui:home-widget',
+  'ui:profile-tab',
   'ui:account-panel',
   'ui:club-panel',
   'ui:system-panel',
   'storage:provider',
+  'storage:driver',
   'core:org-manage',
   'core:users-manage',
   'core:plugins-manage',
   'core:storage-quota-manage',
   'core:storage-nodes-manage',
+  'public:routes',
   'dev:git-install',
 ]);
 
@@ -45,7 +50,7 @@ const GUELTIGE_ICONS = new Set([
 ]);
 
 const GUELTIGE_SURFACES = new Set(['app', 'headless', 'system']);
-const GUELTIGE_SCOPES = new Set(['club', 'team', 'global']);
+const GUELTIGE_SCOPES = new Set(['user', 'club', 'team', 'global']);
 
 test('package.json pinnt alle @pdfme/*-Pakete exakt ohne Caret/Tilde auf 6.2.8', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
@@ -58,7 +63,7 @@ test('package.json pinnt alle @pdfme/*-Pakete exakt ohne Caret/Tilde auf 6.2.8',
   }
 });
 
-test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: system, Team-Admin & System-Panel)', async () => {
+test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: app, Multi-Scope user/club/team, Admin-Panels)', async () => {
   const raw = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8');
   const manifest = JSON.parse(raw);
 
@@ -74,15 +79,20 @@ test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: system, Team-Admin & S
   for (const perm of manifest.permissions) {
     assert.ok(GUELTIGE_PERMISSIONS.has(perm), `Unbekannte SDK-v2-Permission: ${perm}`);
   }
+  assert.ok(manifest.permissions.includes('storage:user-rw'));
+  assert.ok(manifest.permissions.includes('storage:team-rw'));
   assert.ok(manifest.permissions.includes('ui:club-panel'));
   assert.ok(manifest.permissions.includes('ui:system-panel'));
 
-  assert.equal(manifest.navigation.surface, 'system');
+  assert.equal(manifest.navigation.surface, 'app');
   assert.ok(GUELTIGE_SURFACES.has(manifest.navigation.surface));
   assert.ok(Array.isArray(manifest.navigation.scopes) && manifest.navigation.scopes.length > 0);
   for (const scope of manifest.navigation.scopes) {
     assert.ok(GUELTIGE_SCOPES.has(scope), `Unbekannter Scope: ${scope}`);
   }
+  assert.ok(manifest.navigation.scopes.includes('user'));
+  assert.ok(manifest.navigation.scopes.includes('club'));
+  assert.ok(manifest.navigation.scopes.includes('team'));
 
   assert.ok(Array.isArray(manifest.navigation.settingsPanels));
   const teamPanel = manifest.navigation.settingsPanels.find((p) => p.id === 'pdfme-templates');
@@ -197,14 +207,14 @@ test('@pdfme/generator erzeugt ein gültiges PDF-Dokument (%PDF-) unter Node.js'
   assert.ok(bytes.length > 500);
 });
 
-test('plugin.json und package.json sind auf derselben Release-Version (0.2.0) und check:release ist im Workflow verankert', async () => {
+test('plugin.json und package.json sind auf derselben Release-Version (0.3.0) und check:release ist im Workflow verankert', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
   const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8'));
   const workflow = await fs.readFile(
     path.join(ROOT_DIR, '.github/workflows/release.yml'),
     'utf8'
   );
-  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.version, '0.3.0');
   assert.equal(pkg.version, manifest.version);
   assert.ok(pkg.scripts?.['check:release'], 'Script check:release fehlt in package.json');
   assert.match(workflow, /npm ci --legacy-peer-deps/);

@@ -24,8 +24,11 @@ export interface KatalogTemplateDto extends KatalogTemplateEintrag {
 
 export interface TeamTemplateDto {
   id: string;
-  clubId: string;
-  teamId: string;
+  scopeType: 'user' | 'team';
+  ownerUserUuid: string | null;
+  clubId: string | null;
+  teamId: string | null;
+  published: boolean;
   name: string;
   description: string;
   category: KatalogKategorie;
@@ -198,11 +201,18 @@ function mitTeamQuery(pfad: string, teamId?: string): string {
 export async function ladeTeamTemplatesApi(
   apiFetch: ApiFetchFn,
   teamId?: string
-): Promise<{ templates: TeamTemplateDto[]; isReadOnly: boolean }> {
-  return apiJson<{ templates: TeamTemplateDto[]; isReadOnly: boolean }>(
-    apiFetch,
-    mitTeamQuery('/templates', teamId)
-  );
+): Promise<{
+  templates: TeamTemplateDto[];
+  isReadOnly: boolean;
+  canDesign?: boolean;
+  scopeType?: 'user' | 'team';
+}> {
+  return apiJson<{
+    templates: TeamTemplateDto[];
+    isReadOnly: boolean;
+    canDesign?: boolean;
+    scopeType?: 'user' | 'team';
+  }>(apiFetch, mitTeamQuery('/templates', teamId));
 }
 
 export async function erstelleTeamTemplateApi(
@@ -214,6 +224,7 @@ export async function erstelleTeamTemplateApi(
     domain?: string;
     templateJson: Template;
     sampleData?: Record<string, string>[];
+    published?: boolean;
   },
   teamId?: string
 ): Promise<TeamTemplateDto> {
@@ -238,6 +249,7 @@ export async function aktualisiereTeamTemplateApi(
     domain?: string;
     templateJson?: Template;
     sampleData?: Record<string, string>[];
+    published?: boolean;
   },
   teamId?: string
 ): Promise<TeamTemplateDto> {

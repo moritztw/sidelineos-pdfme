@@ -1,6 +1,12 @@
 import type { Template } from '@pdfme/common';
 import { generate } from '@pdfme/generator';
-import type { ClubKontext, TeamKontext, BenutzerKonto } from '@sidelineos/plugin-sdk';
+import type {
+  ClubKontext,
+  ClubRolle,
+  TeamKontext,
+  TeamRolle,
+  BenutzerKonto,
+} from '@sidelineos/plugin-sdk';
 import starterCatalog from '../../catalog-repo/catalog.json';
 import rosterTemplate from '../../catalog-repo/templates/roster-default/template.json';
 import rosterSample from '../../catalog-repo/templates/roster-default/sample-data.json';
@@ -89,7 +95,7 @@ function pruefeHttpsUrlBrowser(raw: string): string {
 
 /**
  * Browser-seitiger In-Memory-Backend-Adapter ausschließlich für die lokale AI-Studio-Vorschau (App.tsx).
- * Spiegelt den exakten HTTP/JSON-Vertrag aus src/server.ts wider und wird nicht in dist/client.js gebündelt.
+ * Spiegelt den exakten Multi-Scope-Vertrag (user / team / club / system) aus src/server.ts wider.
  */
 export function erstelleVorschauBackendStore() {
   const jetzt = new Date().toISOString();
@@ -112,13 +118,40 @@ export function erstelleVorschauBackendStore() {
     },
   ];
 
-  const teamTemplates: TeamTemplateDto[] = [
+  const templates: TeamTemplateDto[] = [
+    {
+      id: 'tpl-demo-user-personal',
+      scopeType: 'user',
+      ownerUserUuid: 'user-coach-1',
+      clubId: null,
+      teamId: null,
+      published: true,
+      name: 'Mein persönliches Playbook-Blatt',
+      description: 'Private Vorlage im persönlichen Bereich (nur für dich sichtbar).',
+      category: 'playbook',
+      domain: 'playbook',
+      templateJson: structuredClone(STARTER_ASSETS['playbook-page'].template),
+      sampleData: structuredClone(STARTER_ASSETS['playbook-page'].sampleData),
+      basePdfStorageKey: null,
+      catalogSourceId: 'official',
+      catalogTemplateId: 'playbook-page',
+      catalogVersion: '1.0.0',
+      catalogLatestVersion: '1.0.0',
+      updateVerfuegbar: false,
+      createdBy: 'user-coach-1',
+      updatedBy: 'user-coach-1',
+      createdAt: jetzt,
+      updatedAt: jetzt,
+    },
     {
       id: 'tpl-demo-seniors-roster',
+      scopeType: 'team',
+      ownerUserUuid: null,
       clubId: 'club-lions',
       teamId: 'team-seniors',
+      published: true,
       name: 'Kaderliste Seniors (Saison 2026)',
-      description: 'Importierte und angepasste Kaderliste für Spieltage.',
+      description: 'Freigegebene Team-Vorlage — für alle Team-Mitglieder im Ausfüll-Modus nutzbar.',
       category: 'roster',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['roster-default'].template),
@@ -135,9 +168,36 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
+      id: 'tpl-demo-seniors-draft',
+      scopeType: 'team',
+      ownerUserUuid: null,
+      clubId: 'club-lions',
+      teamId: 'team-seniors',
+      published: false,
+      name: 'Spieltags-Checkliste (Entwurf)',
+      description: 'Noch nicht freigegeben — erst nach Freigabe für Team-Mitglieder sichtbar.',
+      category: 'gameday',
+      domain: 'core',
+      templateJson: structuredClone(STARTER_ASSETS['gameday-sheet'].template),
+      sampleData: structuredClone(STARTER_ASSETS['gameday-sheet'].sampleData),
+      basePdfStorageKey: null,
+      catalogSourceId: 'official',
+      catalogTemplateId: 'gameday-sheet',
+      catalogVersion: '1.0.0',
+      catalogLatestVersion: '1.0.0',
+      updateVerfuegbar: false,
+      createdBy: 'user-coach-1',
+      updatedBy: 'user-coach-1',
+      createdAt: jetzt,
+      updatedAt: jetzt,
+    },
+    {
       id: 'tpl-demo-u19-archive',
+      scopeType: 'team',
+      ownerUserUuid: null,
       clubId: 'club-lions',
       teamId: 'team-u19-2025',
+      published: true,
       name: 'U19 Spieltagsbogen 2025',
       description: 'Archivierte Vorlage der vergangenen Saison (schreibgeschützt).',
       category: 'gameday',
@@ -186,10 +246,12 @@ export function erstelleVorschauBackendStore() {
 
   return {
     erstelleApiFetch(kontext: {
-      scope: 'system' | 'club';
-      club: ClubKontext;
-      team: TeamKontext;
+      scope: 'user' | 'team' | 'club' | 'system';
+      club: ClubKontext | null;
+      team: TeamKontext | null;
       user: BenutzerKonto;
+      clubRolle?: ClubRolle | null;
+      effektiveTeamRolle?: TeamRolle | null;
     }): ApiFetchFn {
       return async (subPfad: string, init: RequestInit = {}): Promise<Response> => {
         const method = (init.method ?? 'GET').toUpperCase();
@@ -330,19 +392,50 @@ export function erstelleVorschauBackendStore() {
         }
 
         // -------------------------------------------------------------------
-        // Team-/Club-Scope
+        // User-Scope oder Team-/Club-Scope
         // -------------------------------------------------------------------
-        const isReadOnly = kontext.team.status === 'ARCHIVED';
-        const aktiveTeamId = query.get('teamId')?.trim() || kontext.team.id;
-        const sperrePruefen = () =>
-          isReadOnly
-            ? jsonResponse(
-                { fehler: 'Archiviertes Team: Änderungen an PDF-Templates sind gesperrt.' },
-                409
-              )
-            : null;
+        const istUserScope = kontext.scope === 'user';
+        const teamRolle = kontext.effektiveTeamRolle ?? 'TEAM_ADMIN';
+        const clubRolle = kontext.clubRolle ?? 'CLUB_MEMBER';
+        const darfVerwalten = istUserScope
+          ? true
+          : teamRolle === 'TEAM_ADMIN' || clubRolle === 'CLUB_ADMIN' || Boolean(kontext.user.istSysadmin);
+        const nurFreigegebene = !istUserScope && !darfVerwalten;
+        const isReadOnly = istUserScope
+          ? false
+          : kontext.team?.status === 'ARCHIVED' || !darfVerwalten;
+        const aktiveTeamId = query.get('teamId')?.trim() || kontext.team?.id || '';
+
+        const passtZumScope = (t: TeamTemplateDto) => {
+          if (istUserScope) {
+            return t.scopeType === 'user' && t.ownerUserUuid === kontext.user.uuid;
+          }
+          if (t.scopeType !== 'team' || t.clubId !== kontext.club?.id || t.teamId !== aktiveTeamId) {
+            return false;
+          }
+          return nurFreigegebene ? t.published : true;
+        };
+
+        const sperrePruefen = () => {
+          if (!darfVerwalten) {
+            return jsonResponse(
+              { fehler: 'Nur Team- oder Vereinsadministratoren dürfen Team-PDF-Templates bearbeiten.' },
+              403
+            );
+          }
+          if (!istUserScope && kontext.team?.status === 'ARCHIVED') {
+            return jsonResponse(
+              { fehler: 'Archiviertes Team: Änderungen an PDF-Templates sind gesperrt.' },
+              409
+            );
+          }
+          return null;
+        };
 
         if (method === 'GET' && pfad === '/catalog-templates') {
+          if (!darfVerwalten) {
+            return jsonResponse({ fehler: 'Keine Berechtigung für den Katalog-Browser.' }, 403);
+          }
           return jsonResponse({
             templates: sammleKatalogTemplates(),
             sources: quellen.filter((q) => q.enabled).map(zuQuelleDto),
@@ -350,10 +443,58 @@ export function erstelleVorschauBackendStore() {
         }
 
         if (method === 'GET' && (pfad === '/' || pfad === '/templates')) {
-          const gefiltert = teamTemplates
-            .filter((t) => t.clubId === kontext.club.id && t.teamId === aktiveTeamId)
-            .map((t) => structuredClone(t));
-          return jsonResponse({ templates: gefiltert, isReadOnly });
+          const gefiltert = templates.filter(passtZumScope).map((t) => structuredClone(t));
+          return jsonResponse({
+            templates: gefiltert,
+            isReadOnly,
+            canDesign: darfVerwalten && !isReadOnly,
+            scopeType: istUserScope ? 'user' : 'team',
+          });
+        }
+
+        const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
+        if (method === 'POST' && renderMatch) {
+          const id = decodeURIComponent(renderMatch[1]);
+          const tpl = templates.find((t) => t.id === id && passtZumScope(t));
+          if (!tpl) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
+
+          try {
+            const rawInputs = Array.isArray(body.inputs) ? body.inputs : null;
+            if (rawInputs && rawInputs.length > 50) {
+              return jsonResponse(
+                { fehler: 'Maximal 50 Datensätze pro Render-Vorgang zulässig.', code: 'TOO_MANY_INPUTS' },
+                400
+              );
+            }
+            const inputs =
+              rawInputs && rawInputs.length > 0
+                ? rawInputs.map((e) => normalisiereInputDatensatz(e))
+                : erstelleVorschauInputs(tpl.templateJson, tpl.sampleData);
+
+            const pdfBytes = await generate({
+              template: tpl.templateJson,
+              inputs,
+              plugins: PDFME_SCHEMA_PLUGINS,
+            });
+            const fileName = baueSicherenPdfDateinamen(
+              typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName : tpl.name
+            );
+            return jsonResponse({
+              templateId: tpl.id,
+              templateName: tpl.name,
+              fileName,
+              mimeType: 'application/pdf',
+              byteLength: pdfBytes.byteLength,
+              pageCount: inputs.length,
+              pdfBase64: uint8ArrayZuBase64(pdfBytes),
+              generatedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            return jsonResponse(
+              { fehler: err instanceof Error ? err.message : 'PDF-Rendering fehlgeschlagen.' },
+              400
+            );
+          }
         }
 
         if (method === 'POST' && pfad === '/templates') {
@@ -369,8 +510,15 @@ export function erstelleVorschauBackendStore() {
             const ts = new Date().toISOString();
             const neu: TeamTemplateDto = {
               id: `tpl-preview-${idZaehler++}`,
-              clubId: kontext.club.id,
-              teamId: aktiveTeamId,
+              scopeType: istUserScope ? 'user' : 'team',
+              ownerUserUuid: istUserScope ? kontext.user.uuid : null,
+              clubId: istUserScope ? null : kontext.club?.id ?? null,
+              teamId: istUserScope ? null : aktiveTeamId,
+              published: istUserScope
+                ? body.published !== undefined
+                  ? Boolean(body.published)
+                  : true
+                : Boolean(body.published),
               name,
               description: typeof body.description === 'string' ? body.description.trim() : '',
               category: kat,
@@ -390,7 +538,7 @@ export function erstelleVorschauBackendStore() {
               createdAt: ts,
               updatedAt: ts,
             };
-            teamTemplates.unshift(neu);
+            templates.unshift(neu);
             return jsonResponse({ template: structuredClone(neu) }, 201);
           } catch (err) {
             return jsonResponse(
@@ -416,8 +564,11 @@ export function erstelleVorschauBackendStore() {
           const ts = new Date().toISOString();
           const neu: TeamTemplateDto = {
             id: `tpl-preview-${idZaehler++}`,
-            clubId: kontext.club.id,
-            teamId: aktiveTeamId,
+            scopeType: istUserScope ? 'user' : 'team',
+            ownerUserUuid: istUserScope ? kontext.user.uuid : null,
+            clubId: istUserScope ? null : kontext.club?.id ?? null,
+            teamId: istUserScope ? null : aktiveTeamId,
+            published: istUserScope ? true : Boolean(body.published),
             name:
               typeof body.name === 'string' && body.name.trim()
                 ? body.name.trim()
@@ -438,71 +589,25 @@ export function erstelleVorschauBackendStore() {
             createdAt: ts,
             updatedAt: ts,
           };
-          teamTemplates.unshift(neu);
+          templates.unshift(neu);
           return jsonResponse({ template: structuredClone(neu) }, 201);
-        }
-
-        const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
-        if (method === 'POST' && renderMatch) {
-          const id = decodeURIComponent(renderMatch[1]);
-          const tpl = teamTemplates.find(
-            (t) => t.clubId === kontext.club.id && t.teamId === aktiveTeamId && t.id === id
-          );
-          if (!tpl) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
-
-          try {
-            const rawInputs = Array.isArray(body.inputs) ? body.inputs : null;
-            if (rawInputs && rawInputs.length > 50) {
-              return jsonResponse(
-                { fehler: 'Maximal 50 Datensätze pro Render-Vorgang zulässig.', code: 'TOO_MANY_INPUTS' },
-                400
-              );
-            }
-            const inputs =
-              rawInputs && rawInputs.length > 0
-                ? rawInputs.map((e) => normalisiereInputDatensatz(e))
-                : erstelleVorschauInputs(tpl.templateJson, tpl.sampleData);
-
-            const pdfBytes = await generate({
-              template: tpl.templateJson,
-              inputs,
-              plugins: PDFME_SCHEMA_PLUGINS,
-            });
-            const fileName = baueSicherenPdfDateinamen(
-              typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName : tpl.name
-            );
-            return jsonResponse({
-              fileName,
-              mimeType: 'application/pdf',
-              byteLength: pdfBytes.byteLength,
-              pageCount: inputs.length,
-              pdfBase64: uint8ArrayZuBase64(pdfBytes),
-            });
-          } catch (err) {
-            return jsonResponse(
-              { fehler: err instanceof Error ? err.message : 'PDF-Rendering fehlgeschlagen.' },
-              400
-            );
-          }
         }
 
         const tplMatch = pfad.match(/^\/templates\/([^/]+)$/);
         if (tplMatch) {
           const id = decodeURIComponent(tplMatch[1]);
-          const idx = teamTemplates.findIndex(
-            (t) => t.clubId === kontext.club.id && t.teamId === aktiveTeamId && t.id === id
-          );
+          const idx = templates.findIndex((t) => t.id === id && passtZumScope(t));
           if (idx === -1) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
 
           if (method === 'GET') {
-            return jsonResponse({ template: structuredClone(teamTemplates[idx]), isReadOnly });
+            return jsonResponse({ template: structuredClone(templates[idx]), isReadOnly });
           }
 
           if (method === 'PATCH' || method === 'PUT') {
             const sperre = sperrePruefen();
             if (sperre) return sperre;
             try {
-              const t = teamTemplates[idx];
+              const t = templates[idx];
               if (typeof body.name === 'string' && body.name.trim()) t.name = body.name.trim();
               if (typeof body.description === 'string') t.description = body.description.trim();
               if (
@@ -516,6 +621,9 @@ export function erstelleVorschauBackendStore() {
               }
               if (Array.isArray(body.sampleData)) {
                 t.sampleData = structuredClone(body.sampleData) as Record<string, string>[];
+              }
+              if (body.published !== undefined) {
+                t.published = Boolean(body.published);
               }
               t.updatedBy = kontext.user.uuid;
               t.updatedAt = new Date().toISOString();
@@ -531,7 +639,7 @@ export function erstelleVorschauBackendStore() {
           if (method === 'DELETE') {
             const sperre = sperrePruefen();
             if (sperre) return sperre;
-            teamTemplates.splice(idx, 1);
+            templates.splice(idx, 1);
             return jsonResponse({ deleted: true });
           }
         }

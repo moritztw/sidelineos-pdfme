@@ -5,6 +5,9 @@ import {
   ArrowLeft,
   Copy,
   DownloadCloud,
+  EyeOff,
+  FileText,
+  Globe,
   Pencil,
   Plus,
   RefreshCw,
@@ -78,11 +81,22 @@ function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
   };
 }
 
+export interface TeamTemplatesPanelProps extends PluginSettingsPanelProps {
+  /** 'user' für persönlichen Bereich (user:<id>), 'team' (Default) für Team-/Club-Scope. */
+  scopeMode?: 'user' | 'team';
+  /** Optionaler Direktwechsel in den Ausfüll-/Export-Modus (aus HauptAnsicht). */
+  onOpenFillMode?: (tpl: TeamTemplateDto) => void;
+}
+
 export function TeamTemplatesPanel({
   team,
+  user,
   locale,
   apiFetch,
-}: PluginSettingsPanelProps) {
+  scopeMode = 'team',
+  onOpenFillMode,
+}: TeamTemplatesPanelProps) {
+  const istUserScope = scopeMode === 'user';
   const [ansicht, setAnsicht] = useState<'team' | 'katalog'>('team');
   const [templates, setTemplates] = useState<TeamTemplateDto[]>([]);
   const [katalogTemplates, setKatalogTemplates] = useState<KatalogTemplateDto[]>([]);
@@ -111,6 +125,7 @@ export function TeamTemplatesPanel({
   const [editorName, setEditorName] = useState('');
   const [editorBeschreibung, setEditorBeschreibung] = useState('');
   const [editorKategorie, setEditorKategorie] = useState<KatalogKategorie>('general');
+  const [editorPublished, setEditorPublished] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [speichertEditor, setSpeichertEditor] = useState(false);
 
@@ -118,11 +133,13 @@ export function TeamTemplatesPanel({
   const [aktionId, setAktionId] = useState<string | null>(null);
   const [loeschBestaetigungId, setLoeschBestaetigungId] = useState<string | null>(null);
 
-  const isReadOnly = Boolean(team?.status === 'ARCHIVED' || backendReadOnly);
-  const teamId = team?.id ?? null;
+  const isReadOnly = istUserScope ? false : Boolean(team?.status === 'ARCHIVED' || backendReadOnly);
+  const teamId = istUserScope ? undefined : team?.id;
+  const kontextBereit = istUserScope ? Boolean(user?.uuid) : Boolean(team?.id);
+  const kontextLabel = istUserScope ? 'Persönlicher Bereich' : team?.name ?? 'Team';
 
   const ladeTeamTemplates = useCallback(async () => {
-    if (!teamId) {
+    if (!kontextBereit) {
       setTemplates([]);
       setLaedtTeam(false);
       return;
@@ -134,14 +151,14 @@ export function TeamTemplatesPanel({
       setTemplates(daten.templates);
       setBackendReadOnly(Boolean(daten.isReadOnly));
     } catch (err) {
-      setFehler(err instanceof Error ? err.message : 'Team-Vorlagen konnten nicht geladen werden.');
+      setFehler(err instanceof Error ? err.message : 'Vorlagen konnten nicht geladen werden.');
     } finally {
       setLaedtTeam(false);
     }
-  }, [apiFetch, teamId]);
+  }, [apiFetch, kontextBereit, teamId]);
 
   const ladeKatalog = useCallback(async () => {
-    if (!teamId) return;
+    if (!kontextBereit) return;
     setLaedtKatalog(true);
     setFehler(null);
     try {
@@ -153,28 +170,30 @@ export function TeamTemplatesPanel({
     } finally {
       setLaedtKatalog(false);
     }
-  }, [apiFetch, teamId]);
+  }, [apiFetch, kontextBereit]);
 
-  // Bei Team-Wechsel Editor schließen und Team-Liste neu laden
+  // Bei Scope-/Team-Wechsel Editor schließen und Liste neu laden
+  const scopeKey = istUserScope ? `user:${user?.uuid ?? ''}` : `team:${team?.id ?? ''}`;
   useEffect(() => {
     setAktivesTemplate(null);
     setLoeschBestaetigungId(null);
     setNeuOffen(false);
     setHinweis(null);
     void ladeTeamTemplates();
-  }, [teamId, ladeTeamTemplates]);
+  }, [scopeKey, ladeTeamTemplates]);
 
   useEffect(() => {
-    if (ansicht === 'katalog' && !katalogGeladen && teamId) {
+    if (ansicht === 'katalog' && !katalogGeladen && kontextBereit) {
       void ladeKatalog();
     }
-  }, [ansicht, katalogGeladen, ladeKatalog, teamId]);
+  }, [ansicht, katalogGeladen, ladeKatalog, kontextBereit]);
 
   const oeffneEditor = useCallback((tpl: TeamTemplateDto) => {
     setAktivesTemplate(tpl);
     setEditorName(tpl.name);
     setEditorBeschreibung(tpl.description);
     setEditorKategorie(tpl.category);
+    setEditorPublished(tpl.published);
     setEditorDirty(false);
     setFehler(null);
     setHinweis(null);
@@ -182,7 +201,7 @@ export function TeamTemplatesPanel({
 
   const handleTemplateErstellen = async (event: FormEvent) => {
     event.preventDefault();
-    if (isReadOnly || !teamId) return;
+    if (isReadOnly || !kontextBereit) return;
     setErstelltGerade(true);
     setFehler(null);
     setHinweis(null);
@@ -217,7 +236,7 @@ export function TeamTemplatesPanel({
 
   const handleTemplateSpeichern = useCallback(
     async (templateJson: Template, sampleData: Record<string, string>[]) => {
-      if (!aktivesTemplate || isReadOnly || !teamId) return;
+      if (!aktivesTemplate || isReadOnly || !kontextBereit) return;
       setSpeichertEditor(true);
       setFehler(null);
       try {
@@ -231,6 +250,7 @@ export function TeamTemplatesPanel({
             category: editorKategorie,
             templateJson,
             sampleData,
+            ...(istUserScope ? {} : { published: editorPublished }),
           },
           teamId
         );
@@ -238,17 +258,29 @@ export function TeamTemplatesPanel({
         setEditorName(aktualisiert.name);
         setEditorBeschreibung(aktualisiert.description);
         setEditorKategorie(aktualisiert.category);
+        setEditorPublished(aktualisiert.published);
         setTemplates((prev) => prev.map((t) => (t.id === aktualisiert.id ? aktualisiert : t)));
       } finally {
         setSpeichertEditor(false);
       }
     },
-    [aktivesTemplate, apiFetch, editorBeschreibung, editorKategorie, editorName, isReadOnly, teamId]
+    [
+      aktivesTemplate,
+      apiFetch,
+      editorBeschreibung,
+      editorKategorie,
+      editorName,
+      editorPublished,
+      isReadOnly,
+      istUserScope,
+      kontextBereit,
+      teamId,
+    ]
   );
 
   const handleServerRender = useCallback(
     async (inputs: Record<string, string>[]) => {
-      if (!aktivesTemplate || !teamId) {
+      if (!aktivesTemplate || !kontextBereit) {
         throw new Error('Kein aktives Template ausgewählt.');
       }
       return rendereTemplateUeberServerApi(
@@ -258,11 +290,37 @@ export function TeamTemplatesPanel({
         teamId
       );
     },
-    [aktivesTemplate, apiFetch, teamId]
+    [aktivesTemplate, apiFetch, kontextBereit, teamId]
   );
 
+  const handleFreigabeUmschalten = async (tpl: TeamTemplateDto) => {
+    if (isReadOnly || istUserScope || !kontextBereit) return;
+    setAktionId(tpl.id);
+    setFehler(null);
+    setHinweis(null);
+    try {
+      const neuStatus = !tpl.published;
+      const aktualisiert = await aktualisiereTeamTemplateApi(
+        apiFetch,
+        tpl.id,
+        { published: neuStatus },
+        teamId
+      );
+      setTemplates((prev) => prev.map((t) => (t.id === aktualisiert.id ? aktualisiert : t)));
+      setHinweis(
+        neuStatus
+          ? `Vorlage „${aktualisiert.name}“ für alle Team-Mitglieder freigegeben.`
+          : `Freigabe für „${aktualisiert.name}“ zurückgezogen (nur noch für Admins sichtbar).`
+      );
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Freigabe-Status konnte nicht geändert werden.');
+    } finally {
+      setAktionId(null);
+    }
+  };
+
   const handleDuplizieren = async (quelle: TeamTemplateDto) => {
-    if (isReadOnly || !teamId) return;
+    if (isReadOnly || !kontextBereit) return;
     setAktionId(quelle.id);
     setFehler(null);
     setHinweis(null);
@@ -280,7 +338,11 @@ export function TeamTemplatesPanel({
         teamId
       );
       setTemplates((prev) => [kopie, ...prev]);
-      setHinweis(`Kopie „${kopie.name}“ erstellt.`);
+      setHinweis(
+        istUserScope
+          ? `Kopie „${kopie.name}“ erstellt.`
+          : `Kopie „${kopie.name}“ als Entwurf erstellt (noch nicht freigegeben).`
+      );
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Vorlage konnte nicht dupliziert werden.');
     } finally {
@@ -289,7 +351,7 @@ export function TeamTemplatesPanel({
   };
 
   const handleLoeschen = async (templateId: string) => {
-    if (isReadOnly || !teamId) return;
+    if (isReadOnly || !kontextBereit) return;
     setAktionId(templateId);
     setFehler(null);
     setHinweis(null);
@@ -297,7 +359,7 @@ export function TeamTemplatesPanel({
       await loescheTeamTemplateApi(apiFetch, templateId, teamId);
       setTemplates((prev) => prev.filter((t) => t.id !== templateId));
       setLoeschBestaetigungId(null);
-      setHinweis('Team-Vorlage gelöscht.');
+      setHinweis('Vorlage gelöscht.');
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Vorlage konnte nicht gelöscht werden.');
     } finally {
@@ -310,7 +372,7 @@ export function TeamTemplatesPanel({
     catalogTemplateId: string,
     customName?: string
   ) => {
-    if (isReadOnly || !teamId) return;
+    if (isReadOnly || !kontextBereit) return;
     const key = `${sourceId}:${catalogTemplateId}`;
     setAktionId(key);
     setFehler(null);
@@ -328,7 +390,11 @@ export function TeamTemplatesPanel({
       setTemplates((prev) => [importiert, ...prev]);
       setAnsicht('team');
       oeffneEditor(importiert);
-      setHinweis(`Vorlage „${importiert.name}“ als eigene Team-Kopie importiert.`);
+      setHinweis(
+        istUserScope
+          ? `Vorlage „${importiert.name}“ in deinen persönlichen Bereich importiert.`
+          : `Vorlage „${importiert.name}“ als Entwurf importiert — über „Für Team freigegeben“ aktivierbar.`
+      );
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Katalog-Import fehlgeschlagen.');
     } finally {
@@ -363,7 +429,7 @@ export function TeamTemplatesPanel({
     });
   }, [katalogTemplates, suchbegriff, kategorieFilter]);
 
-  if (!team) {
+  if (!kontextBereit) {
     return (
       <section className="sideline-pdfme-root rounded-xl border border-sl-border bg-sl-surface p-6">
         <h1 className="text-lg font-semibold text-sl-heading">PDF-Templates</h1>
@@ -376,13 +442,14 @@ export function TeamTemplatesPanel({
   }
 
   // =========================================================================
-  // Editor-Ansicht (aktives Team-Template im @pdfme/ui Designer / Viewer)
+  // Editor-Ansicht (aktives Template im @pdfme/ui Designer / Viewer)
   // =========================================================================
   if (aktivesTemplate) {
     const metaGeaendert =
       editorName.trim() !== aktivesTemplate.name ||
       editorBeschreibung.trim() !== aktivesTemplate.description ||
-      editorKategorie !== aktivesTemplate.category;
+      editorKategorie !== aktivesTemplate.category ||
+      (!istUserScope && editorPublished !== aktivesTemplate.published);
 
     return (
       <section className="sideline-pdfme-root space-y-4">
@@ -401,9 +468,17 @@ export function TeamTemplatesPanel({
                 {aktivesTemplate.name}
               </h1>
               <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
-                <span>{team.name}</span>
+                <span>{kontextLabel}</span>
                 <span aria-hidden="true">·</span>
                 <span>{KATEGORIE_LABELS[aktivesTemplate.category]}</span>
+                {!istUserScope && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className={editorPublished ? 'text-sl-success-text' : 'text-sl-warning-text'}>
+                      {editorPublished ? 'Für Team freigegeben' : 'Entwurf (nur Admins)'}
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">
                   Geändert {formatiereZeitpunkt(aktivesTemplate.updatedAt)}
@@ -427,7 +502,7 @@ export function TeamTemplatesPanel({
           )}
         </header>
 
-        {/* Kompakte Metadaten-Leiste (editierbar bei aktiven Teams) */}
+        {/* Kompakte Metadaten-Leiste (editierbar bei aktivem Kontext) */}
         {!isReadOnly && (
           <div className="grid grid-cols-1 gap-3 rounded-xl border border-sl-border bg-sl-surface p-4 md:grid-cols-12">
             <div className="md:col-span-4 space-y-1">
@@ -460,7 +535,7 @@ export function TeamTemplatesPanel({
                 ))}
               </select>
             </div>
-            <div className="md:col-span-5 space-y-1">
+            <div className={istUserScope ? 'md:col-span-5 space-y-1' : 'md:col-span-3 space-y-1'}>
               <label htmlFor="pdfme-edit-desc" className="block text-xs text-sl-muted">
                 Kurzbeschreibung
               </label>
@@ -470,10 +545,23 @@ export function TeamTemplatesPanel({
                 maxLength={500}
                 value={editorBeschreibung}
                 onChange={(e) => setEditorBeschreibung(e.target.value)}
-                placeholder="Verwendungszweck im Team…"
+                placeholder={istUserScope ? 'Persönliche Notiz…' : 'Verwendungszweck im Team…'}
                 className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm text-sl-primary"
               />
             </div>
+            {!istUserScope && (
+              <div className="md:col-span-2 flex items-end pb-1.5">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-sl-primary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editorPublished}
+                    onChange={(e) => setEditorPublished(e.target.checked)}
+                    className="h-4 w-4 rounded border-sl-border accent-sl-accent"
+                  />
+                  Für Team freigegeben
+                </label>
+              </div>
+            )}
           </div>
         )}
 
@@ -493,7 +581,7 @@ export function TeamTemplatesPanel({
           sampleData={aktivesTemplate.sampleData}
           readOnly={isReadOnly}
           locale={locale}
-          teamName={team.name}
+          teamName={kontextLabel}
           saving={speichertEditor}
           onSave={handleTemplateSpeichern}
           onServerRender={handleServerRender}
@@ -504,18 +592,19 @@ export function TeamTemplatesPanel({
   }
 
   // =========================================================================
-  // Übersichts-Ansicht (Meine Team-Vorlagen & Katalog-Browser)
+  // Übersichts-Ansicht (Eigene/Team-Vorlagen & Katalog-Browser)
   // =========================================================================
   return (
     <section className="sideline-pdfme-root space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4 border-b border-sl-border pb-4">
         <div className="space-y-1">
           <h1 className="text-xl font-semibold tracking-tight text-sl-heading">
-            PDF-Templates — {team.name}
+            {istUserScope ? 'Meine PDF-Vorlagen' : `PDF-Templates — ${kontextLabel}`}
           </h1>
           <p className="text-sm text-sl-muted">
-            Team-spezifische PDF-Vorlagen gestalten oder aus dem Katalog als eigene Kopie
-            übernehmen.
+            {istUserScope
+              ? 'Persönliche PDF-Vorlagen gestalten oder aus dem Katalog in deinen Bereich übernehmen.'
+              : 'Team-Vorlagen gestalten, aus dem Katalog übernehmen und nach Prüfung für Team-Mitglieder freigeben.'}
           </p>
         </div>
 
@@ -547,7 +636,7 @@ export function TeamTemplatesPanel({
                 : 'text-sl-muted hover:text-sl-primary'
             }`}
           >
-            Team-Vorlagen ({templates.length})
+            {istUserScope ? 'Eigene Vorlagen' : 'Team-Vorlagen'} ({templates.length})
           </button>
           <button
             type="button"
@@ -740,13 +829,17 @@ export function TeamTemplatesPanel({
             <div className="px-6 py-12 text-center space-y-3">
               <p className="text-sm font-medium text-sl-heading">
                 {templates.length === 0
-                  ? `Noch keine PDF-Vorlagen für ${team.name}`
+                  ? istUserScope
+                    ? 'Noch keine persönlichen PDF-Vorlagen'
+                    : `Noch keine PDF-Vorlagen für ${kontextLabel}`
                   : 'Keine Vorlagen entsprechen dem aktuellen Filter'}
               </p>
               <p className="mx-auto max-w-md text-xs text-sl-muted">
                 {templates.length === 0
-                  ? 'Lege eine eigene Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog als bearbeitbare Team-Kopie.'
-                  : 'Filter oder Suchbegriff anpassen, um alle Team-Vorlagen zu sehen.'}
+                  ? istUserScope
+                    ? 'Lege eine eigene Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog in deinen persönlichen Bereich.'
+                    : 'Lege eine eigene Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog. Neue Team-Vorlagen starten als Entwurf bis zur Freigabe.'
+                  : 'Filter oder Suchbegriff anpassen, um alle Vorlagen zu sehen.'}
               </p>
               {templates.length === 0 && !isReadOnly && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
@@ -797,6 +890,20 @@ export function TeamTemplatesPanel({
 
                       <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
                         <span>{KATEGORIE_LABELS[tpl.category]}</span>
+                        {!istUserScope && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                tpl.published
+                                  ? 'font-medium text-sl-success-text'
+                                  : 'font-medium text-sl-warning-text'
+                              }
+                            >
+                              {tpl.published ? 'Freigegeben' : 'Entwurf (nur Admins)'}
+                            </span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{feldZahl} Felder</span>
                         <span aria-hidden="true">·</span>
@@ -840,6 +947,17 @@ export function TeamTemplatesPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {onOpenFillMode && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenFillMode(tpl)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+                        >
+                          <FileText className="h-3.5 w-3.5" />
+                          Ausfüllen
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => oeffneEditor(tpl)}
@@ -848,6 +966,27 @@ export function TeamTemplatesPanel({
                         <Pencil className="h-3.5 w-3.5" />
                         {isReadOnly ? 'Ansehen' : 'Bearbeiten'}
                       </button>
+
+                      {!isReadOnly && !istUserScope && (
+                        <button
+                          type="button"
+                          disabled={beschaeftigt}
+                          onClick={() => void handleFreigabeUmschalten(tpl)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          {tpl.published ? (
+                            <>
+                              <EyeOff className="h-3.5 w-3.5" />
+                              Zurückziehen
+                            </>
+                          ) : (
+                            <>
+                              <Globe className="h-3.5 w-3.5" />
+                              Freigeben
+                            </>
+                          )}
+                        </button>
+                      )}
 
                       {!isReadOnly && (
                         <>
@@ -988,7 +1127,9 @@ export function TeamTemplatesPanel({
                           ? 'Importiert…'
                           : bereitsImTeam
                             ? 'Erneut als Kopie importieren'
-                            : 'Für Team importieren'}
+                            : istUserScope
+                              ? 'In meinen Bereich importieren'
+                              : 'Für Team importieren'}
                       </button>
                     </div>
                   </div>
