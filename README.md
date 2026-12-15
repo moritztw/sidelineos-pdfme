@@ -1,125 +1,71 @@
-# sidelineos-pdfme
+<p align="center">
+  <img src="docs/assets/sidelineos-logo.svg" alt="SidelineOS Logo" width="140" />
+</p>
 
-Multi-Scope PDF-Template-Designer, Ausfüll-Modus, Katalog-Synchronisation, Cross-Plugin-Export-API und Server-/Client-PDF-Renderer auf Basis von **pdfme `6.2.8`** für **[SidelineOS-Core (`dev` / SDK 2.0)](https://github.com/moritztw/SidelineOS-core/tree/dev)**.
+# SidelineOS – PDF-Templates (`pdfme`)
 
----
+> Teil des **[SidelineOS-Ökosystems](https://github.com/moritztw/SidelineOS)** · Kategorie: **`creation`** · SDK: **`v3.0`**
 
-## Überblick & Rollenmodell
-
-- **Persönlicher Bereich (`user:<id>` über `/me/*`):** Voller Zugriff auf **Template-Designer**, **Katalog-Import** (`sidelineos-pdfme-catalog`) und **Dokumenten-Erstellung** für eigene, strikt nutzerisolierte Vorlagen (`storage:user-rw`).
-- **Vereins-Bereich (`club:<id>` über `/clubs/:clubId/*`):**
-  - **`CLUB_ADMIN` / Sysadmin:** Vereinsweite Vorlagen erstellen, für Ziel-Module markieren und gezielt für alle Vereinsmitglieder freigeben (`storage:club-rw`). Neue Vereins-Vorlagen starten als Entwurf (`published = false`).
-  - **`CLUB_MEMBER`:** Sehen ausschließlich freigegebene Vereins-Vorlagen im geschützten Ausfüll-Modus (`@pdfme/ui` `Form`).
-- **Team-Bereich (`team:<id>` über `/teams/:teamId/*`):**
-  - **`TEAM_ADMIN` / `CLUB_ADMIN` / Sysadmin:** Team-Templates erstellen, aus dem Katalog importieren, für Ziel-Module markieren und explizit freigeben (`published = false` als Standard für neue Vorlagen).
-  - **`MEMBER` / `STAFF`:** Sehen ausschließlich freigegebene Team-Templates im geschützten Ausfüll- & Export-Modus — ohne Zugriff auf Designer, Entwürfe oder Katalog-Import.
-- **Cross-Plugin Export-API (`v0.4.0`):**
-  - Templates lassen sich im Designer und Katalog über **`targetModules`** (`SidelineOS pluginId`, z. B. `["playbook"]`, `["roster"]`, `["attendance"]`) für fremde Module markieren.
-  - Andere SidelineOS-Module rufen ebenenübergreifend alle verfügbaren Vorlagen (`user` + freigegebene `club`- + freigegebene `team`-Vorlagen) ab und exportieren entweder **direkt als PDF (Option A)** oder übergeben vorausgefüllte Daten zur Nachbearbeitung in `PdfmeFormView` (**Option C Handoff**).
-  - Vollständige Integrations-Referenz mit Copy-Paste-Snippets: **[`docs/PLUGIN_INTEGRATION.md`](./docs/PLUGIN_INTEGRATION.md)**.
-- **Exaktes Version-Pinning (`6.2.8`):** `@pdfme/common`, `@pdfme/generator`, `@pdfme/schemas` und `@pdfme/ui` sind ohne `^`/`~` in `package.json` fixiert und autark in `dist/client.js` / `dist/server.js` gebündelt.
-- **Gescopte Styles (`dist/client.css`):** Tailwind-Utilities werden beim Build strikt auf `.sideline-pdfme-root` gescopt und nutzen direkt die Theme-Tokens (`--sl-*`) von SidelineOS-Core.
+Visueller PDF-Vorlagen-Designer, geschützter Formular-Ausfüllmodus, PDF/AcroForm-Importer und Cross-Plugin-Export auf Basis von `@pdfme/*` v6.2.8. Vereine, Teams und Units gestalten eigene Formulare im Unified Space Model, teilen sie per Principal-Grants und exportieren Daten aus anderen Modulen direkt als fertiges PDF.
 
 ---
 
-## Installation in SidelineOS-Core
+## Zielgruppen
 
-### Option A: Über GitHub-Release (`.tar.gz` / Plugin-Store)
+- **Trainer & Spieler:** Freigegebene Vorlagen (Kaderlisten, Spieltagsbögen, Playbooks) ohne Layout-Kenntnisse ausfüllen, über `⌘K` direkt finden und als PDF exportieren.
+- **Space- & Vereins-Admins:** Eigene Vorlagen im Designer gestalten, bestehende PDF-Formulare inkl. AcroForm-Feldern importieren, Entwürfe freigeben und gezielt für andere Spaces teilen.
+- **System-Admins / Entwickler:** Kuratierte HTTPS-Katalogquellen zentral pflegen und fremde SidelineOS-Plugins über die v3-Export-API (Direkt-PDF & Handoff) anbinden.
 
-1. Release-Tag setzen (z. B. `git tag v0.4.0 && git push origin v0.4.0`).
-2. `.github/workflows/release.yml` führt `npm run check:release` aus und veröffentlicht `pdfme.tar.gz`, `pdfme.tar.gz.sha256` und `plugin.json`.
-3. Im SidelineOS-System-Admin-Panel installieren und für die gewünschten Vereine/Teams bzw. im persönlichen Bereich aktivieren.
+## Abhängigkeiten & Schnittstellen
 
-### Option B: Über `SidelineOS-dev-git-tools` (Git-Build)
-
-Repository-URL `https://github.com/moritztw/sidelineos-pdfme` im Core-Modul **Git-Build & Reload** eintragen und bauen lassen (`npm run build:plugin`).
-
----
-
-## API-Referenz
-
-Routen unter dem Core-Plugin-Prefix:
-- Persönlicher Scope: `/api/v2/plugins/pdfme/me/...`
-- Vereins-Scope: `/api/v2/plugins/pdfme/clubs/:clubId/...` (optional `?teamId=<TEAM_ID>` für Team-Settings-Panel)
-- Team-Scope: `/api/v2/plugins/pdfme/teams/:teamId/...`
-- System-Scope: `/api/v2/plugins/pdfme/system/...`
-
-### Cross-Plugin Export-Endpunkte (ebenenübergreifend)
-
-| Methode | Pfad | Beschreibung |
-| --- | --- | --- |
-| `GET` | `/export/templates?module=<pluginId>` | Aggregiert alle zugänglichen, für `<pluginId>` markierten Templates (`user` + freigegebene `club` + freigegebene `team`) inkl. extrahierter Feldliste `fields`. |
-| `POST` | `/export/templates/:id/render` | Direkt-PDF-Render (Option A) mit 1:1-Feldnamen-Matching, automatischer Tabellen-Serialisierung & Mehrseiten-Support (`max. 50` Datensätze / `10 MiB`). |
-| `POST` | `/export/handoffs` | Legt eine nutzergebundene, 30 Min. gültige Export-Übergabe für Option C an (`?handoff=<id>`). |
-| `GET` | `/export/handoffs/:handoffId` | Lädt eine Export-Übergabe inkl. aktuellem Template (prüft Nutzerbindung, TTL & aktuelle Freigabe). |
-
-### Scope-CRUD-Endpunkte (`user` / `club` / `team`)
-
-| Methode | Pfad | Berechtigung | Beschreibung |
+### Abhängigkeiten
+| Abhängigkeit | Version / Typ | Pflicht | Beschreibung |
 | --- | --- | --- | --- |
-| `GET` | `/templates` | `user` (eigene) · Club/Team: alle Rollen (Mitglieder nur `published = true`, Admins alle) | Listet Templates inkl. `targetModules`, `isReadOnly`, `canDesign`, `scopeType`. |
-| `GET` | `/templates/:id` | wie oben | Lädt ein einzelnes Template inkl. `templateJson` und `sampleData`. |
-| `POST` | `/templates/:id/render` | wie oben | Rendert das Template serverseitig als PDF (`application/pdf`, Base64). |
-| `POST` | `/templates` | `user` · Club: `CLUB_ADMIN` · Team: `TEAM_ADMIN`/`CLUB_ADMIN` | Legt ein neues Template an (in Club/Team standardmäßig `published: false`). |
-| `POST` | `/templates/import-catalog` | wie oben | Copy-on-Import nach SHA-256-Prüfung (übernimmt `targetModules` aus dem Katalog). |
-| `PUT` / `PATCH` | `/templates/:id` | wie oben | Aktualisiert Metadaten, Layout, Testdaten, `targetModules` oder `published`-Status. |
-| `DELETE` | `/templates/:id` | wie oben | Löscht ein Template. |
-| `POST` | `/templates/:id/storage-presign` | wie oben | Signierte Upload-/Download-URLs für Base-PDFs/Fonts (`storage:user-rw` / `storage:club-rw` / `storage:team-rw`). |
-| `GET` | `/catalog-templates` | wie oben | Zwischengespeicherte Vorlagen aller aktiven Katalog-Quellen. |
+| `SidelineOS-core` | `>= 0.3.0` | Ja | Basis-Laufzeit & Unified Space Model |
+| `@sidelineos/plugin-sdk` | `^3.0.0` | Ja | SDK-Vertrag (Types zur Build-Zeit) |
+| `@pdfme/common`, `ui`, `generator`, `schemas` | `6.2.8` | Ja | PDF-Designer, Formular-Viewer und PDF-Generator |
+| Fremde SidelineOS-Module (z. B. `playbook`, `roster`) | beliebig | Nein | Optionaler Cross-Plugin-Export über `targetModules` |
 
-### System-Endpunkte (nur Sysadmin)
-
-| Methode | Pfad | Beschreibung |
+### Bereitgestellte Endpunkte & Erweiterungspunkte (Ausgehend)
+| Typ | Pfad / Slot / URI | Beschreibung |
 | --- | --- | --- |
-| `GET` / `POST` | `/catalog-sources` | Katalog-Quellen auflisten oder neue HTTPS-Quelle anlegen. |
-| `PATCH` / `DELETE` | `/catalog-sources/:id` | Quelle bearbeiten oder löschen (offizielle Quelle geschützt). |
-| `POST` | `/catalog-sources/:id/sync` | Einzelne Quelle abrufen (`If-None-Match` / `304`). |
-| `POST` | `/catalog-sources/sync-all` | Alle aktiven Quellen synchronisieren. |
-| `GET` | `/catalog-templates` | Alle zwischengespeicherten Katalog-Vorlagen auflisten. |
+| API (`user`) | `/api/v3/plugins/pdfme/me/*` | Persönliche Vorlagen, geteilte Vorlagen, PDF-Rendering & v3-Export |
+| API (`space`) | `/api/v3/plugins/pdfme/spaces/:spaceId/*` | Space-Vorlagen, Principal-Grants, Katalog-Import & Hierarchie-Export |
+| API (`system`) | `/api/v3/plugins/pdfme/system/*` | Verwaltung externer HTTPS-Katalogquellen (nur Sysadmins) |
+| Entity-URI | `sideline://pdfme/template/<id>` | Deep-Link-Ziel für `⌘K`-Suche (`searchEntities`) |
+| Settings-Panels | `pdfme-templates` (`space`), `pdfme-catalog` (`system`) | Verwaltungs-Panels in den Space- und System-Einstellungen |
 
----
+### Genutzte Core- & Plugin-Schnittstellen (Eingehend)
+| Capability / Hook | Pflicht | Zweck |
+| --- | --- | --- |
+| `db:plugin-schema` | Ja | Eigenes PostgreSQL-Schema `plugin_pdfme` (Migrationen `001`–`004`) |
+| `storage:user-rw` / `storage:space-rw` | Ja | Ablage von Vorlagen-Assets im User- und Space-Storage-Pool |
+| `grants:manage` | Ja | Lesende Freigaben einzelner Vorlagen über Principals (`user:*`, `space:*`, `group:*`) |
+| `metrics:emit` | Ja | Zählmetriken für PDF-Rendering, Vorlagenanlage und Export-Handoffs |
+| `ui:space-panel` / `ui:system-panel` | Ja | Einbindung der Einstellungs-Panels im Core |
 
-## Externes Katalog-Repository (`sidelineos-pdfme-catalog`)
-
-Im Unterordner `catalog-repo/` liegt ein kopierbares Starter-Repository inkl. `catalog.json` (mit `targetModules`), 3 geprüften Grundstamm-Vorlagen, `scripts/validate-catalog.mjs`, GitHub-CI-Workflow und `AI_HANDSHAKE.md`.
-
----
-
-## Vorlage für `SidelineOS-plugin-catalog`
-
-```json
-{
-  "id": "pdfme",
-  "name": "PDF-Templates (pdfme)",
-  "kurzbeschreibung": "Team-spezifischer PDF-Template-Designer auf Basis von pdfme mit nachladbarem Katalog.",
-  "version": "0.4.0",
-  "sdkVersion": "2.0",
-  "minCoreVersion": "0.2.0",
-  "author": "moritztw",
-  "repositoryUrl": "https://github.com/moritztw/sidelineos-pdfme",
-  "icon": "layers",
-  "permissions": [
-    "db:plugin-schema",
-    "storage:user-rw",
-    "storage:club-rw",
-    "storage:team-rw",
-    "ui:club-panel",
-    "ui:system-panel"
-  ],
-  "downloadUrl": "https://github.com/moritztw/sidelineos-pdfme/releases/download/v0.4.0/pdfme.tar.gz",
-  "sha256": "<SHA256_AUS_PDFME_TAR_GZ_SHA256>"
-}
-```
-
----
-
-## Lokale Entwicklung & Prüf-Befehle
+## Schnellstart
 
 ```bash
-npm install --legacy-peer-deps
-npm run dev            # Lokale SidelineOS-Host-Vorschau inkl. Multi-Scope, Club-Ebene & Export-Simulator (Port 3000)
-npm run lint           # TypeScript-Prüfung (tsc --noEmit)
-npm test               # Build + Katalog-Validierung + alle automatisierten Tests
-npm run pack:plugin    # Erzeugt build-release/pdfme.tar.gz + .sha256 + plugin.json
-npm run check:release  # Vollständiger Release-Check (lint + test + pack:plugin)
+npm install
+npm run lint
+npm test
+npm run build
 ```
+
+## Dokumentation
+
+Die vollständige Dokumentation liegt direkt in diesem Repository unter [`docs/`](docs/):
+
+1. [01 – Überblick](docs/01-ueberblick.md)
+2. [02 – Nutzer Dokumentation](docs/02-nutzer-dokumentation.md)
+3. [03 – Administration](docs/03-administration.md)
+4. [04 – Entwicklung](docs/04-entwicklung.md)
+
+## Transparenzhinweis zur Entwicklung
+
+Dieses Repository wurde maßgeblich mit Unterstützung von KI-Werkzeugen entworfen und entwickelt. Der Quellcode wurde bisher nicht vollständig manuell Zeile für Zeile durch Menschen auditiert. Bitte prüfe sicherheitskritische Konfigurationen vor dem produktiven Einsatz und melde Fehler oder Sicherheitslücken gerne als GitHub Issue.
+
+## Lizenz
+
+Veröffentlicht unter der **GNU Affero General Public License v3.0 (AGPL-3.0)** – siehe [`LICENSE`](LICENSE).

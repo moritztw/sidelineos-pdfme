@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveScope,
   BenutzerKonto,
-  ClubKontext,
-  ClubRolle,
-  TeamKontext,
-  TeamRolle,
+  MemberSpaceSummary,
+  PluginSearchResultItem,
+  SpaceBreadcrumbEintrag,
+  SpaceKontext,
+  SpaceRolle,
 } from '@sidelineos/plugin-sdk';
 import {
   Archive,
@@ -13,9 +14,12 @@ import {
   ExternalLink,
   FileDown,
   FileText,
+  Layers,
+  Lock,
   Moon,
   Plug,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sun,
   User,
@@ -35,53 +39,150 @@ import { erstelleVorschauBackendStore } from './dev/previewBackendAdapter.ts';
 
 type VorschauAnsicht =
   | 'app-user'
-  | 'app-club-admin'
-  | 'app-club-member'
-  | 'app-team-admin'
-  | 'app-team-member'
+  | 'app-space-admin'
+  | 'app-space-member'
+  | 'app-space-guest'
   | 'export-simulator'
-  | 'panel-club'
+  | 'panel-space'
   | 'panel-system';
 
-const DEMO_CLUB: ClubKontext = {
-  id: 'club-lions',
-  slug: 'lions',
-  name: 'SidelineOS Lions e.V.',
-  speicher: {
-    nodeId: 'local-default',
-    quotaBytes: 5 * 1024 * 1024 * 1024,
-    usedBytes: 128 * 1024 * 1024,
-    softLimitPercent: 90,
-    auslastungProzent: 2.5,
-    softLimitErreicht: false,
-    hardLimitErreicht: false,
-  },
-  metadata: {},
-  erstelltAm: '2026-01-15T10:00:00.000Z',
-};
-
-const DEMO_TEAMS: TeamKontext[] = [
+const DEMO_SPACES: SpaceKontext[] = [
   {
-    id: 'team-seniors',
-    clubId: 'club-lions',
-    slug: 'seniors',
-    name: 'Seniors Tackle',
+    id: 'spc-verein',
+    parentSpaceId: null,
+    rootSpaceId: 'spc-verein',
+    depth: 0,
+    kind: 'club',
+    slug: 'lions',
+    name: 'SidelineOS Lions e.V.',
+    description: 'Hauptverein',
+    accentColor: '#2563eb',
+    visibility: 'private',
+    joinPolicy: 'invite_only',
+    memberListVisibility: 'members',
     status: 'ACTIVE',
-    akzentFarbe: '#2563eb',
+    inheritParentAdmins: true,
+    storageMode: 'own',
+    storageNodeId: 'local-default',
+    storageQuotaBytes: 5 * 1024 * 1024 * 1024,
+    storageUsedBytes: 128 * 1024 * 1024,
+    storageSoftLimitPercent: 90,
     metadata: {},
-    erstelltAm: '2026-01-15T10:05:00.000Z',
+    createdAt: '2026-01-15T10:00:00.000Z',
   },
   {
-    id: 'team-u19-2025',
-    clubId: 'club-lions',
+    id: 'spc-herren',
+    parentSpaceId: 'spc-verein',
+    rootSpaceId: 'spc-verein',
+    depth: 1,
+    kind: 'team',
+    slug: 'herren',
+    name: 'Herren Tackle',
+    description: '1. Herrenmannschaft',
+    accentColor: '#2563eb',
+    visibility: 'private',
+    joinPolicy: 'invite_only',
+    memberListVisibility: 'members',
+    status: 'ACTIVE',
+    inheritParentAdmins: true,
+    storageMode: 'inherit_parent',
+    storageNodeId: 'local-default',
+    storageQuotaBytes: null,
+    storageUsedBytes: 42 * 1024 * 1024,
+    storageSoftLimitPercent: 90,
+    metadata: {},
+    createdAt: '2026-01-15T10:05:00.000Z',
+  },
+  {
+    id: 'spc-offense',
+    parentSpaceId: 'spc-herren',
+    rootSpaceId: 'spc-verein',
+    depth: 2,
+    kind: 'unit',
+    slug: 'offense',
+    name: 'Offense-Unit',
+    description: 'Offense-Positionsgruppe',
+    accentColor: '#0891b2',
+    visibility: 'private',
+    joinPolicy: 'invite_only',
+    memberListVisibility: 'members',
+    status: 'ACTIVE',
+    inheritParentAdmins: true,
+    storageMode: 'inherit_parent',
+    storageNodeId: 'local-default',
+    storageQuotaBytes: null,
+    storageUsedBytes: 12 * 1024 * 1024,
+    storageSoftLimitPercent: 90,
+    metadata: {},
+    createdAt: '2026-01-16T09:00:00.000Z',
+  },
+  {
+    id: 'spc-archiv',
+    parentSpaceId: 'spc-verein',
+    rootSpaceId: 'spc-verein',
+    depth: 1,
+    kind: 'team',
     slug: 'u19-2025',
     name: 'U19 Saison 2025 (Archiv)',
+    description: 'Archivierte Saison',
+    accentColor: '#64748b',
+    visibility: 'private',
+    joinPolicy: 'invite_only',
+    memberListVisibility: 'members',
     status: 'ARCHIVED',
-    akzentFarbe: '#64748b',
+    inheritParentAdmins: true,
+    storageMode: 'inherit_parent',
+    storageNodeId: 'local-default',
+    storageQuotaBytes: null,
+    storageUsedBytes: 8 * 1024 * 1024,
+    storageSoftLimitPercent: 90,
     metadata: {},
-    erstelltAm: '2025-01-10T10:00:00.000Z',
+    createdAt: '2025-01-10T10:00:00.000Z',
+  },
+  {
+    id: 'spc-locked',
+    parentSpaceId: 'spc-verein',
+    rootSpaceId: 'spc-verein',
+    depth: 1,
+    kind: 'group',
+    slug: 'camp-2026',
+    name: 'Trainingslager (Offline-Lock)',
+    description: 'Offline ausgecheckt',
+    accentColor: '#d97706',
+    visibility: 'private',
+    joinPolicy: 'invite_only',
+    memberListVisibility: 'members',
+    status: 'LOCKED',
+    lockOwnerNode: 'camp-node-01',
+    lockExpiresAt: '2026-12-31T20:00:00.000Z',
+    inheritParentAdmins: true,
+    storageMode: 'inherit_parent',
+    storageNodeId: 'local-default',
+    storageQuotaBytes: null,
+    storageUsedBytes: 5 * 1024 * 1024,
+    storageSoftLimitPercent: 90,
+    metadata: {},
+    createdAt: '2026-02-10T08:00:00.000Z',
   },
 ];
+
+function ermittleBreadcrumbs(spaceId: string): SpaceBreadcrumbEintrag[] {
+  const pfad: SpaceBreadcrumbEintrag[] = [];
+  let aktuell = DEMO_SPACES.find((s) => s.id === spaceId) ?? null;
+  while (aktuell) {
+    pfad.unshift({
+      id: aktuell.id,
+      slug: aktuell.slug,
+      name: aktuell.name,
+      kind: aktuell.kind,
+      depth: aktuell.depth,
+    });
+    aktuell = aktuell.parentSpaceId
+      ? DEMO_SPACES.find((s) => s.id === aktuell!.parentSpaceId) ?? null
+      : null;
+  }
+  return pfad;
+}
 
 const DEMO_ADMIN_USER: BenutzerKonto = {
   uuid: 'user-coach-1',
@@ -105,18 +206,21 @@ const DEMO_MEMBER_USER: BenutzerKonto = {
   erstelltAm: '2026-02-01T10:00:00.000Z',
 };
 
-const PFAD_LABELS: Record<VorschauAnsicht, string> = {
-  'app-user': '/app/pdfme (user:user-coach-1)',
-  'app-club-admin': '/app/pdfme (club:club-lions · CLUB_ADMIN)',
-  'app-club-member': '/app/pdfme (club:club-lions · CLUB_MEMBER)',
-  'app-team-admin': '/app/pdfme (team · TEAM_ADMIN)',
-  'app-team-member': '/app/pdfme (team · MEMBER)',
-  'export-simulator': 'Fremd-Plugin → /api/v2/plugins/pdfme/teams/:id/export/*',
-  'panel-club': '/admin/club/pdfme-templates',
-  'panel-system': '/admin/system/pdfme-catalog',
+const DEMO_GUEST_USER: BenutzerKonto = {
+  uuid: 'user-guest-3',
+  benutzername: 'gast.scout',
+  vollerName: 'Gast Scout',
+  email: 'gast@extern.local',
+  istSysadmin: false,
+  preferredLocale: 'de',
+  metadata: {},
+  erstelltAm: '2026-03-01T10:00:00.000Z',
 };
 
-const SIMULATOR_BEISPIEL_DATEN: Record<string, { label: string; fileName: string; inputs: Record<string, unknown>[] }> = {
+const SIMULATOR_BEISPIEL_DATEN: Record<
+  string,
+  { label: string; fileName: string; inputs: Record<string, unknown>[] }
+> = {
   playbook: {
     label: 'Playbook-Modul (2 Spielzüge → Mehrseiten-PDF)',
     fileName: 'lions-playbook-export',
@@ -131,19 +235,19 @@ const SIMULATOR_BEISPIEL_DATEN: Record<string, { label: string; fileName: string
         playName: 'Twins Left — Inside Zone Read',
         formationTag: '11 Personnel · Pistol',
         diagramCaption: 'OL blockt Zone links · QB liest Backside DE',
-        coachingPoints: 'Bei Crashendem DE hält der QB und attackiert das C-Gap.',
+        coachingPoints: 'Bei crashendem DE hält der QB und attackiert das C-Gap.',
       },
     ],
   },
   roster: {
     label: 'Kader-Modul (Spieler-Tabelle)',
-    fileName: 'seniors-kader-2026',
+    fileName: 'herren-kader-2026',
     inputs: [
       {
         clubName: 'SidelineOS Lions e.V.',
-        documentTitle: 'Aktueller Kader — Seniors Tackle',
+        documentTitle: 'Aktueller Kader — Herren Tackle',
         seasonDate: '2026-04-12',
-        teamSummary: 'Seniors Tackle · 4 aktive Spieler im Export',
+        teamSummary: 'Herren Tackle · 4 aktive Spieler im Export',
         rosterTable: [
           ['7', 'Lukas Weber', 'QB', 'Aktiv'],
           ['24', 'Jonas Richter', 'RB', 'Aktiv'],
@@ -170,9 +274,13 @@ const SIMULATOR_BEISPIEL_DATEN: Record<string, { label: string; fileName: string
 
 function FremdPluginExportSimulator({
   apiFetch,
+  aktiverSpaceName,
+  breadcrumbPfad,
   onOeffneHandoff,
 }: {
   apiFetch: ApiFetchFn;
+  aktiverSpaceName: string;
+  breadcrumbPfad: string;
   onOeffneHandoff: (handoffId: string) => void;
 }) {
   const [modulId, setModulId] = useState<'playbook' | 'roster' | 'attendance'>('playbook');
@@ -191,7 +299,9 @@ function FremdPluginExportSimulator({
       setTemplates(res.templates);
       setScopes(res.includedScopes);
     } catch (err) {
-      setFehler(err instanceof Error ? err.message : 'Export-Templates konnten nicht geladen werden.');
+      setFehler(
+        err instanceof Error ? err.message : 'Export-Templates konnten nicht geladen werden.'
+      );
     } finally {
       setLaedt(false);
     }
@@ -249,12 +359,12 @@ function FremdPluginExportSimulator({
       <header className="flex flex-wrap items-start justify-between gap-4 border-b border-sl-border pb-4">
         <div className="space-y-1">
           <h1 className="text-xl font-semibold tracking-tight text-sl-heading">
-            Fremd-Plugin Export-Simulator (v0.4.0)
+            Fremd-Plugin Export-Simulator (SDK v3.0)
           </h1>
           <p className="text-sm text-sl-muted">
-            Simuliert ein anderes SidelineOS-Modul, das über die Export-API alle passenden
-            Vorlagen aus allen Ebenen ({scopes.join(' + ') || 'user + club + team'}) abruft und
-            automatisch mit Modul-Daten befüllt.
+            Simuliert ein Fremd-Modul im Space <strong>{aktiverSpaceName}</strong> ({breadcrumbPfad}
+            ). Aggregiert automatisch eigene Vorlagen, übergeordnete Space-Ebenen und
+            Principal-Freigaben ({scopes.join(' + ') || 'user + space'}).
           </p>
         </div>
 
@@ -300,13 +410,16 @@ function FremdPluginExportSimulator({
       <div className="rounded-xl border border-sl-border bg-sl-surface overflow-hidden">
         <div className="border-b border-sl-border px-5 py-3 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-sl-heading">
-            Verfügbare Export-Vorlagen für <code className="font-mono">{modulId}</code> ({templates.length})
+            Verfügbare Export-Vorlagen für <code className="font-mono">{modulId}</code> (
+            {templates.length})
           </span>
           <span className="text-xs text-sl-muted">{beispiel.label}</span>
         </div>
 
         {laedt ? (
-          <div className="px-5 py-8 text-center text-xs text-sl-muted">Lädt Export-Vorlagen…</div>
+          <div className="px-5 py-8 text-center text-xs text-sl-muted">
+            Lädt Export-Vorlagen…
+          </div>
         ) : templates.length === 0 ? (
           <div className="px-5 py-10 text-center space-y-2">
             <p className="text-sm font-medium text-sl-heading">
@@ -314,51 +427,60 @@ function FremdPluginExportSimulator({
             </p>
             <p className="text-xs text-sl-muted">
               Markiere im Designer eine Vorlage mit <code className="font-mono">{modulId}</code>{' '}
-              und gib sie im Verein oder Team frei — sie erscheint dann sofort hier.
+              und gib sie im Space frei — sie erscheint sofort hier und in allen Unter-Spaces.
             </p>
           </div>
         ) : (
           <div className="divide-y divide-sl-border">
-            {templates.map((tpl) => (
-              <div
-                key={tpl.id}
-                className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-baseline gap-2">
-                    <span className="font-medium text-sl-heading">{tpl.name}</span>
-                    <span className="font-mono text-xs text-sl-accent">
-                      Ebene: {SCOPE_LABELS[tpl.scopeType]}
-                    </span>
+            {templates.map((tpl) => {
+              const herkunftSpace = tpl.spaceId
+                ? DEMO_SPACES.find((s) => s.id === tpl.spaceId)?.name ?? tpl.spaceId
+                : null;
+              return (
+                <div
+                  key={tpl.id}
+                  className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="font-medium text-sl-heading">{tpl.name}</span>
+                      <span className="font-mono text-xs text-sl-accent">
+                        {SCOPE_LABELS[tpl.scopeType]}
+                        {herkunftSpace ? ` · ${herkunftSpace}` : ''}
+                        {tpl.sharedViaGrant ? ' · via Freigabe' : ''}
+                      </span>
+                    </div>
+                    {tpl.description && <p className="text-xs text-sl-muted">{tpl.description}</p>}
+                    <div className="text-xs text-sl-muted font-mono">
+                      Felder: {tpl.fields.map((f) => f.name).join(', ') || 'keine'}
+                    </div>
                   </div>
-                  {tpl.description && <p className="text-xs text-sl-muted">{tpl.description}</p>}
-                  <div className="text-xs text-sl-muted font-mono">
-                    Felder: {tpl.fields.map((f) => f.name).join(', ') || 'keine'}
-                  </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={aktionId !== null}
-                    onClick={() => void handleHandoff(tpl)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    {aktionId === `hof:${tpl.id}` ? 'Übergibt…' : 'Vorgefüllt nachbearbeiten (Option C)'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={aktionId !== null}
-                    onClick={() => void handleDirektPdf(tpl)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    <FileDown className="h-3.5 w-3.5" />
-                    {aktionId === `pdf:${tpl.id}` ? 'Rendert…' : 'Direkt als PDF (Option A)'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={aktionId !== null}
+                      onClick={() => void handleHandoff(tpl)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      {aktionId === `hof:${tpl.id}`
+                        ? 'Übergibt…'
+                        : 'Vorgefüllt nachbearbeiten (Option C)'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aktionId !== null}
+                      onClick={() => void handleDirektPdf(tpl)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <FileDown className="h-3.5 w-3.5" />
+                      {aktionId === `pdf:${tpl.id}` ? 'Rendert…' : 'Direkt als PDF (Option A)'}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -367,13 +489,17 @@ function FremdPluginExportSimulator({
 }
 
 /**
- * Lokale SidelineOS-Core-dev-Host-Vorschau (Multi-Scope, echte Club-Ebene & Cross-Plugin Export-Simulator).
+ * Lokale SidelineOS-Core-v0.3.0-Host-Vorschau (SDK v3.0 — Unified Space Model,
+ * 3-Ebenen-Space-Baum, Archiv/Lock-Zustände, Principal-Grants, ⌘K-Suche & Export-Simulator).
  */
 export default function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [ansicht, setAnsicht] = useState<VorschauAnsicht>('app-team-admin');
-  const [teamId, setTeamId] = useState<string>(DEMO_TEAMS[0].id);
-  const [aktiverHandoffId, setAktiverHandoffId] = useState<string | null>(null);
+  const [ansicht, setAnsicht] = useState<VorschauAnsicht>('app-space-admin');
+  const [spaceId, setSpaceId] = useState<string>('spc-offense');
+  const [aktiveView, setAktiveView] = useState<string>('');
+  const [suchbegriff, setSuchbegriff] = useState('');
+  const [suchTreffer, setSuchTreffer] = useState<PluginSearchResultItem[]>([]);
+
   const storeRef = useRef<ReturnType<typeof erstelleVorschauBackendStore> | null>(null);
   if (!storeRef.current) {
     storeRef.current = erstelleVorschauBackendStore();
@@ -383,58 +509,93 @@ export default function App() {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const aktivesTeam = DEMO_TEAMS.find((t) => t.id === teamId) ?? DEMO_TEAMS[0];
-  const istMemberAnsicht = ansicht === 'app-team-member' || ansicht === 'app-club-member';
-  const aktiverUser = istMemberAnsicht ? DEMO_MEMBER_USER : DEMO_ADMIN_USER;
-  const effektiveTeamRolle: TeamRolle | null =
-    ansicht === 'app-user' || ansicht === 'app-club-admin' || ansicht === 'app-club-member'
-      ? null
-      : ansicht === 'app-team-member'
-        ? 'MEMBER'
-        : 'TEAM_ADMIN';
-  const clubRolle: ClubRolle | null =
-    ansicht === 'app-user'
-      ? null
-      : istMemberAnsicht
-        ? 'CLUB_MEMBER'
-        : 'CLUB_ADMIN';
+  const aktiverSpace = DEMO_SPACES.find((s) => s.id === spaceId) ?? DEMO_SPACES[0];
+  const spaceBreadcrumbs = useMemo(() => ermittleBreadcrumbs(aktiverSpace.id), [aktiverSpace.id]);
 
-  const backendScope =
+  const aktiverUser =
+    ansicht === 'app-space-member'
+      ? DEMO_MEMBER_USER
+      : ansicht === 'app-space-guest'
+        ? DEMO_GUEST_USER
+        : DEMO_ADMIN_USER;
+
+  const effectiveRole: SpaceRolle | null =
+    ansicht === 'app-user' || ansicht === 'panel-system'
+      ? null
+      : ansicht === 'app-space-member'
+        ? 'MEMBER'
+        : ansicht === 'app-space-guest'
+          ? 'GUEST'
+          : 'SPACE_ADMIN';
+
+  const memberSpaces: MemberSpaceSummary[] = useMemo(
+    () =>
+      DEMO_SPACES.map((s) => ({
+        spaceId: s.id,
+        parentSpaceId: s.parentSpaceId,
+        rootSpaceId: s.rootSpaceId,
+        depth: s.depth,
+        slug: s.slug,
+        name: s.name,
+        kind: s.kind,
+        accentColor: s.accentColor,
+        status: s.status,
+        effectiveRole: effectiveRole ?? 'SPACE_ADMIN',
+        tags: [],
+      })),
+    [effectiveRole]
+  );
+
+  const backendScope: 'user' | 'space' | 'system' =
     ansicht === 'panel-system'
       ? 'system'
       : ansicht === 'app-user'
         ? 'user'
-        : ansicht === 'app-club-admin' || ansicht === 'app-club-member' || ansicht === 'panel-club'
-          ? 'club'
-          : 'team';
+        : 'space';
 
-  const kontextTeamFuerBackend =
-    ansicht === 'app-user' || ansicht === 'app-club-admin' || ansicht === 'app-club-member'
-      ? null
-      : aktivesTeam;
+  const kontextKonfig = useMemo(
+    () => ({
+      scope: backendScope,
+      space: backendScope === 'space' ? aktiverSpace : null,
+      spaceBreadcrumbs: backendScope === 'space' ? spaceBreadcrumbs : [],
+      memberSpaces,
+      user: aktiverUser,
+      effectiveRole,
+    }),
+    [backendScope, aktiverSpace, spaceBreadcrumbs, memberSpaces, aktiverUser, effectiveRole]
+  );
 
   const apiFetch = useMemo(
-    () =>
-      storeRef.current!.erstelleApiFetch({
-        scope: backendScope,
-        club: ansicht === 'app-user' ? null : DEMO_CLUB,
-        team: kontextTeamFuerBackend,
-        user: aktiverUser,
-        clubRolle,
-        effektiveTeamRolle,
-      }),
-    [backendScope, ansicht, kontextTeamFuerBackend, aktiverUser, clubRolle, effektiveTeamRolle]
+    () => storeRef.current!.erstelleApiFetch(kontextKonfig),
+    [kontextKonfig]
   );
+
+  useEffect(() => {
+    if (suchbegriff.trim().length < 2) {
+      setSuchTreffer([]);
+      return;
+    }
+    setSuchTreffer(storeRef.current!.sucheTemplates(suchbegriff, kontextKonfig));
+  }, [suchbegriff, kontextKonfig]);
 
   const HauptAnsicht = pdfmePlugin.HauptAnsicht;
   const SettingsPanel = pdfmePlugin.SettingsPanel;
 
   const activeScope: ActiveScope =
     ansicht === 'app-user'
-      ? { type: 'user', id: aktiverUser.uuid }
-      : ansicht === 'app-club-admin' || ansicht === 'app-club-member'
-        ? { type: 'club', id: DEMO_CLUB.id }
-        : { type: 'team', id: aktivesTeam.id };
+      ? { type: 'user' }
+      : { type: 'space', spaceId: aktiverSpace.id };
+
+  const breadcrumbPfad = spaceBreadcrumbs.map((b) => b.name).join(' / ');
+
+  const pfadAnzeige =
+    ansicht === 'app-user'
+      ? `/api/v3/plugins/pdfme/me (${aktiverUser.benutzername})`
+      : ansicht === 'panel-system'
+        ? '/api/v3/plugins/pdfme/system/catalog-sources'
+        : ansicht === 'export-simulator'
+          ? `/api/v3/plugins/pdfme/spaces/${aktiverSpace.id}/export/*`
+          : `/api/v3/plugins/pdfme/spaces/${aktiverSpace.id} (${effectiveRole ?? 'SPACE_ADMIN'})`;
 
   const navItems: Array<{
     id: VorschauAnsicht;
@@ -442,46 +603,81 @@ export default function App() {
     label: string;
     icon: typeof User;
   }> = [
-    { id: 'app-user', gruppe: 'App-Surface (Multi-Scope)', label: 'Persönlicher Bereich', icon: User },
-    { id: 'app-club-admin', gruppe: 'App-Surface (Multi-Scope)', label: 'Verein (Club-Admin)', icon: Building2 },
-    { id: 'app-club-member', gruppe: 'App-Surface (Multi-Scope)', label: 'Verein (Mitglied)', icon: FileText },
-    { id: 'app-team-admin', gruppe: 'App-Surface (Multi-Scope)', label: 'Team (Admin / Designer)', icon: Users },
-    { id: 'app-team-member', gruppe: 'App-Surface (Multi-Scope)', label: 'Team (Mitglied / Ausfüllen)', icon: FileText },
+    { id: 'app-user', gruppe: 'App-Surface (SDK v3.0)', label: 'Persönlicher Bereich (/me)', icon: User },
+    { id: 'app-space-admin', gruppe: 'App-Surface (SDK v3.0)', label: 'Space (SPACE_ADMIN)', icon: Building2 },
+    { id: 'app-space-member', gruppe: 'App-Surface (SDK v3.0)', label: 'Space (MEMBER)', icon: Users },
+    { id: 'app-space-guest', gruppe: 'App-Surface (SDK v3.0)', label: 'Space (GUEST)', icon: FileText },
     { id: 'export-simulator', gruppe: 'Plugin-Integration', label: 'Fremd-Plugin Export-Demo', icon: Plug },
-    { id: 'panel-club', gruppe: 'Einstellungen', label: 'Club-Admin: Templates', icon: FileText },
+    { id: 'panel-space', gruppe: 'Einstellungen', label: 'Space-Admin: Templates', icon: Layers },
     { id: 'panel-system', gruppe: 'Einstellungen', label: 'System: PDF-Katalog', icon: ShieldCheck },
   ];
 
-  const zeigeTeamAuswahl =
-    ansicht === 'app-team-admin' ||
-    ansicht === 'app-team-member' ||
-    ansicht === 'export-simulator' ||
-    ansicht === 'panel-club';
+  const zeigeSpaceAuswahl = ansicht !== 'app-user' && ansicht !== 'panel-system';
 
   return (
     <div className="min-h-screen bg-sl-canvas text-sl-primary flex flex-col">
       {/* Ebene 0: CoreTopBar (56px) */}
-      <header className="h-14 border-b border-sl-border bg-sl-topbar px-4 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-4 min-w-0">
+      <header className="h-14 border-b border-sl-border bg-sl-topbar px-4 flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
           <span className="font-semibold tracking-tight text-sl-heading whitespace-nowrap shrink-0">
-            SidelineOS
+            SidelineOS v0.3
           </span>
-          <span className="hidden sm:inline truncate text-xs font-mono text-sl-muted">
-            {PFAD_LABELS[ansicht]}
+          <span className="hidden lg:inline truncate text-xs font-mono text-sl-muted">
+            {pfadAnzeige}
           </span>
         </div>
 
+        {/* ⌘K Suchleiste (searchEntities-Vorschau) */}
+        <div className="relative hidden md:block w-56 lg:w-72">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sl-muted" />
+          <input
+            type="search"
+            value={suchbegriff}
+            onChange={(e) => setSuchbegriff(e.target.value)}
+            placeholder="⌘K Vorlagen suchen…"
+            aria-label="Globale Template-Suche"
+            className="w-full rounded-lg border border-sl-border bg-sl-surface py-1 pl-8 pr-3 text-xs text-sl-primary"
+          />
+          {suchTreffer.length > 0 && (
+            <div className="absolute left-0 right-0 top-full z-40 mt-1 rounded-lg border border-sl-border bg-sl-surface shadow-lg overflow-hidden">
+              {suchTreffer.map((item) => (
+                <button
+                  key={item.uri}
+                  type="button"
+                  onClick={() => {
+                    setSuchbegriff('');
+                    setSuchTreffer([]);
+                    if (item.spaceId) {
+                      setSpaceId(item.spaceId);
+                    }
+                    setAktiveView(`/template/${item.id}`);
+                    if (!ansicht.startsWith('app-')) setAnsicht('app-space-admin');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-sl-elevated border-b border-sl-border last:border-b-0"
+                >
+                  <div className="text-xs font-medium text-sl-heading truncate">{item.title}</div>
+                  <div className="text-[11px] font-mono text-sl-muted truncate">{item.uri}</div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         <div className="flex items-center gap-2 shrink-0">
-          {zeigeTeamAuswahl && (
+          {zeigeSpaceAuswahl && (
             <select
-              aria-label="Aktives Team wählen"
-              value={teamId}
-              onChange={(e) => setTeamId(e.target.value)}
+              aria-label="Aktiven Space wählen"
+              value={spaceId}
+              onChange={(e) => {
+                setAktiveView('');
+                setSpaceId(e.target.value);
+              }}
               className="rounded-lg border border-sl-border bg-sl-surface px-2.5 py-1 text-xs text-sl-primary"
             >
-              {DEMO_TEAMS.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
+              {DEMO_SPACES.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {'— '.repeat(s.depth)}
+                  {s.name} ({s.kind})
                 </option>
               ))}
             </select>
@@ -501,7 +697,7 @@ export default function App() {
       <div className="flex flex-1 min-h-0">
         {/* Ebene 2: ContextSidebar (248px) */}
         <aside className="w-[248px] shrink-0 border-r border-sl-border bg-sl-surface p-3 space-y-4 hidden md:block">
-          {['App-Surface (Multi-Scope)', 'Plugin-Integration', 'Einstellungen'].map((gruppe) => (
+          {['App-Surface (SDK v3.0)', 'Plugin-Integration', 'Einstellungen'].map((gruppe) => (
             <div key={gruppe} className="space-y-1">
               <div className="px-2.5 text-xs font-medium text-sl-muted">{gruppe}</div>
               {navItems
@@ -513,7 +709,7 @@ export default function App() {
                       key={item.id}
                       type="button"
                       onClick={() => {
-                        setAktiverHandoffId(null);
+                        setAktiveView('');
                         setAnsicht(item.id);
                       }}
                       className={`w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-left whitespace-nowrap ${
@@ -529,6 +725,16 @@ export default function App() {
                 })}
             </div>
           ))}
+
+          {zeigeSpaceAuswahl && (
+            <div className="rounded-lg border border-sl-border bg-sl-canvas p-2.5 space-y-1 text-xs">
+              <div className="font-medium text-sl-heading">Space-Hierarchie</div>
+              <div className="text-sl-muted leading-snug">{breadcrumbPfad}</div>
+              <div className="font-mono text-[11px] text-sl-muted">
+                Status: {aktiverSpace.status} · Depth {aktiverSpace.depth}
+              </div>
+            </div>
+          )}
         </aside>
 
         <div className="flex-1 min-w-0 flex flex-col">
@@ -539,7 +745,7 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  setAktiverHandoffId(null);
+                  setAktiveView('');
                   setAnsicht(item.id);
                 }}
                 className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
@@ -552,23 +758,30 @@ export default function App() {
           </div>
 
           <main className="flex-1 min-w-0 p-4 md:p-6 space-y-4 overflow-y-auto">
-            {aktivesTeam.status === 'ARCHIVED' &&
-              (ansicht === 'app-team-admin' ||
-                ansicht === 'app-team-member' ||
-                ansicht === 'panel-club') && (
-                <div className="flex items-center gap-2 rounded-lg border border-sl-border-strong bg-sl-elevated px-4 py-2.5 text-sm text-sl-warning-text">
-                  <Archive className="h-4 w-4 shrink-0" />
-                  Archiviertes Team: Änderungen an Vorlagen sind gesperrt — Ausfüllen & PDF-Export
-                  bleiben verfügbar.
-                </div>
-              )}
+            {zeigeSpaceAuswahl && aktiverSpace.status === 'ARCHIVED' && (
+              <div className="flex items-center gap-2 rounded-lg border border-sl-border-strong bg-sl-elevated px-4 py-2.5 text-sm text-sl-warning-text">
+                <Archive className="h-4 w-4 shrink-0" />
+                Archivierter Space (409 SPACE_ARCHIVED): Schreibvorgänge sind gesperrt — Ausfüllen &
+                PDF-Export bleiben verfügbar.
+              </div>
+            )}
+
+            {zeigeSpaceAuswahl && aktiverSpace.status === 'LOCKED' && (
+              <div className="flex items-center gap-2 rounded-lg border border-sl-border-strong bg-sl-elevated px-4 py-2.5 text-sm text-sl-warning-text">
+                <Lock className="h-4 w-4 shrink-0" />
+                Offline-Sperre aktiv (423 SPACE_LOCKED · Node {aktiverSpace.lockOwnerNode}): Nur
+                lesender Zugriff möglich.
+              </div>
+            )}
 
             {ansicht === 'export-simulator' ? (
               <FremdPluginExportSimulator
                 apiFetch={apiFetch}
+                aktiverSpaceName={aktiverSpace.name}
+                breadcrumbPfad={breadcrumbPfad}
                 onOeffneHandoff={(handoffId) => {
-                  setAktiverHandoffId(handoffId);
-                  setAnsicht('app-team-admin');
+                  setAktiveView(`?handoff=${handoffId}`);
+                  setAnsicht('app-space-admin');
                 }}
               />
             ) : ansicht.startsWith('app-') && HauptAnsicht ? (
@@ -576,33 +789,42 @@ export default function App() {
                 ctx={{
                   pluginId: 'pdfme',
                   activeScope,
-                  club: ansicht === 'app-user' ? null : DEMO_CLUB,
-                  team: kontextTeamFuerBackend,
+                  space: backendScope === 'space' ? aktiverSpace : null,
+                  spaceBreadcrumbs: backendScope === 'space' ? spaceBreadcrumbs : [],
+                  memberSpaces,
                   isReadOnly:
-                    (ansicht === 'app-team-admin' || ansicht === 'app-team-member') &&
-                    aktivesTeam.status === 'ARCHIVED',
-                  clubRolle,
-                  effektiveTeamRolle,
+                    backendScope === 'space' &&
+                    (aktiverSpace.status === 'ARCHIVED' ||
+                      aktiverSpace.status === 'LOCKED' ||
+                      effectiveRole !== 'SPACE_ADMIN'),
+                  lockInfo:
+                    backendScope === 'space' && aktiverSpace.status === 'LOCKED'
+                      ? {
+                          ownerNode: aktiverSpace.lockOwnerNode ?? 'camp-node-01',
+                          expiresAt: aktiverSpace.lockExpiresAt ?? null,
+                        }
+                      : null,
+                  effectiveRole,
                   user: aktiverUser,
-                  userGroups: [],
-                  activeView: aktiverHandoffId ? `?handoff=${aktiverHandoffId}` : '',
-                  navigateToView: () => {},
+                  userTags: [],
+                  activeView: aktiveView,
+                  navigateToView: (view) => setAktiveView(view),
                   locale: 'de',
                   apiBaseUrl:
                     ansicht === 'app-user'
-                      ? '/api/v2/plugins/pdfme/me'
-                      : ansicht === 'app-club-admin' || ansicht === 'app-club-member'
-                        ? `/api/v2/plugins/pdfme/clubs/${DEMO_CLUB.id}`
-                        : `/api/v2/plugins/pdfme/teams/${aktivesTeam.id}`,
+                      ? '/api/v3/plugins/pdfme/me'
+                      : `/api/v3/plugins/pdfme/spaces/${aktiverSpace.id}`,
                   apiFetch,
                 }}
               />
             ) : SettingsPanel ? (
               <SettingsPanel
                 panelId={ansicht === 'panel-system' ? 'pdfme-catalog' : 'pdfme-templates'}
-                target={ansicht === 'panel-system' ? 'system' : 'club'}
-                club={DEMO_CLUB}
-                team={aktivesTeam}
+                target={ansicht === 'panel-system' ? 'system' : 'space'}
+                space={ansicht === 'panel-system' ? null : aktiverSpace}
+                spaceBreadcrumbs={ansicht === 'panel-system' ? [] : spaceBreadcrumbs}
+                memberSpaces={memberSpaces}
+                effectiveRole={ansicht === 'panel-system' ? null : 'SPACE_ADMIN'}
                 user={DEMO_ADMIN_USER}
                 locale="de"
                 apiFetch={apiFetch}

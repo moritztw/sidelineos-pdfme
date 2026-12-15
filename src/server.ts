@@ -1,13 +1,18 @@
 import type {
+  GrantPermission,
   PluginBackendAnfrage,
   PluginBackendAntwort,
   PluginBackendKontext,
+  PluginGrantsScope,
   PluginManifest,
+  PluginSearchResultItem,
+  PrincipalRef,
   SidelineBackendPlugin,
 } from '@sidelineos/plugin-sdk';
 import sql001 from '../migrations/001_pdfme_schema.sql';
 import sql002 from '../migrations/002_user_scope_and_visibility.sql';
 import sql003 from '../migrations/003_club_scope_and_module_export.sql';
+import sql004 from '../migrations/004_unified_space_scope.sql';
 import manifest from '../plugin.json';
 import {
   PdfmeBackendFehler,
@@ -27,10 +32,13 @@ import {
   findeExportTemplateFuerKontext,
   holeExportHandoff,
   holeTemplate,
+  holeTemplateNachId,
   importiereKatalogTemplate,
   listeExportTemplatesFuerKontext,
   listeTemplates,
+  listeTemplatesNachIds,
   loescheTemplate,
+  sucheSichtbareTemplates,
   type ExportKontextFilter,
   type TemplateScopeZiel,
 } from './server/templateRepo.ts';
@@ -48,6 +56,11 @@ const ERLAUBTE_ASSET_MIME = new Map<string, { ext: string; maxBytes: number }>([
   ['font/otf', { ext: 'otf', maxBytes: MAX_FONT_BYTES }],
   ['font/woff2', { ext: 'woff2', maxBytes: MAX_FONT_BYTES }],
 ]);
+
+const HANDOFF_ID_REGEX = /^hof-[a-f0-9-]{36}$/;
+const PRINCIPAL_REGEX =
+  /^(user:[a-zA-Z0-9._-]{1,128}|space:[a-zA-Z0-9._-]{1,128}|space-role:[a-zA-Z0-9._-]{1,128}:(SPACE_ADMIN|STAFF|MEMBER|GUEST))$/;
+const ERLAUBTE_GRANT_RECHTE = new Set<GrantPermission>(['read', 'comment', 'write']);
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -71,97 +84,145 @@ function fehlerAntwort(err: unknown): PluginBackendAntwort {
   };
 }
 
-function hatClubAdminZugriff(ctx: PluginBackendKontext): boolean {
-  return ctx.clubRolle === 'CLUB_ADMIN' || Boolean(ctx.user?.istSysadmin);
+function hatSpaceAdminZugriff(ctx: PluginBackendKontext): boolean {
+  return ctx.effectiveRole === 'SPACE_ADMIN' || Boolean(ctx.user?.istSysadmin);
 }
 
-function hatTeamAdminZugriff(ctx: PluginBackendKontext): boolean {
+function hatSpaceNutzungsZugriff(ctx: PluginBackendKontext): boolean {
   return (
-    ctx.effektiveTeamRolle === 'TEAM_ADMIN' ||
-    ctx.clubRolle === 'CLUB_ADMIN' ||
-    Boolean(ctx.user?.istSysadmin)
+    hatSpaceAdminZugriff(ctx) ||
+    ctx.effectiveRole === 'STAFF' ||
+    ctx.effectiveRole === 'MEMBER' ||
+    ctx.effectiveRole === 'GUEST'
   );
-}
-
-function hatTeamNutzungsZugriff(ctx: PluginBackendKontext): boolean {
-  return (
-    hatTeamAdminZugriff(ctx) ||
-    ctx.effektiveTeamRolle === 'STAFF' ||
-    ctx.effektiveTeamRolle === 'MEMBER'
-  );
-}
-
-function hatClubNutzungsZugriff(ctx: PluginBackendKontext): boolean {
-  return (
-    hatClubAdminZugriff(ctx) ||
-    ctx.clubRolle === 'CLUB_MEMBER' ||
-    hatTeamNutzungsZugriff(ctx)
-  );
-}
-
-const TEAM_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
-const HANDOFF_ID_REGEX = /^hof-[a-f0-9-]{36}$/;
-
-function loeseExpliziteTeamIdAuf(
-  req: PluginBackendAnfrage,
-  ctx: PluginBackendKontext,
-  body: Record<string, unknown>
-): string | null {
-  if (ctx.team?.id) {
-    return ctx.team.id;
-  }
-  const kandidat =
-    typeof req.query.teamId === 'string'
-      ? req.query.teamId.trim()
-      : typeof body.teamId === 'string'
-        ? body.teamId.trim()
-        : '';
-  if (!kandidat || !TEAM_ID_REGEX.test(kandidat)) {
-    return null;
-  }
-  return kandidat;
-}
-
-function istArchiviertReadOnly(ctx: PluginBackendKontext): boolean {
-  return Boolean(ctx.isReadOnly || ctx.team?.status === 'ARCHIVED');
 }
 
 function pruefeSchreibzugriff(
   ctx: PluginBackendKontext,
   scopeType: TemplateScopeZiel['scopeType']
 ): PluginBackendAntwort | null {
-  if (scopeType === 'team' && istArchiviertReadOnly(ctx)) {
+  if (scopeType !== 'space') return null;
+
+  if (ctx.space?.status === 'LOCKED') {
     return {
-      status: 409,
+      status: 423,
       body: {
-        fehler: 'Archiviertes Team: Änderungen an PDF-Templates sind gesperrt.',
-        code: 'TEAM_ARCHIVED_READ_ONLY',
+        fehler: 'Space ist vorübergehend gesperrt (ausgecheckt): Änderungen sind aktuell nicht möglich.',
+        code: 'SPACE_LOCKED',
+        lockOwnerNode: ctx.lockInfo?.ownerNode ?? ctx.space.lockOwnerNode ?? null,
+        lockExpiresAt: ctx.lockInfo?.expiresAt ?? ctx.space.lockExpiresAt ?? null,
       },
     };
   }
+
+  if (ctx.space?.status === 'ARCHIVED') {
+    return {
+      status: 409,
+      body: {
+        fehler: 'Archivierter Space: Änderungen an PDF-Templates sind gesperrt.',
+        code: 'SPACE_ARCHIVED',
+      },
+    };
+  }
+
+  if (ctx.isReadOnly) {
+    return {
+      status: 403,
+      body: {
+        fehler: 'Dieser Space befindet sich im Nur-Lesen-Modus.',
+        code: 'SPACE_READ_ONLY',
+      },
+    };
+  }
+
   return null;
+}
+
+function meldeMetrik(ctx: PluginBackendKontext, metricKey: string): void {
+  if (!ctx.metrics) return;
+  void ctx.metrics.increment(metricKey, 1).catch(() => undefined);
+}
+
+async function ladeFreigegebeneGrantMap(
+  grants?: PluginGrantsScope
+): Promise<Map<string, GrantPermission>> {
+  const ergebnis = new Map<string, GrantPermission>();
+  if (!grants) return ergebnis;
+  try {
+    const eintraege = await grants.listAccessibleForCurrentUser('template');
+    for (const g of eintraege) {
+      if (!g.resourceId) continue;
+      // Höchstes Recht bevorzugen falls mehrere Grants greifen
+      const bisher = ergebnis.get(g.resourceId);
+      if (
+        !bisher ||
+        g.permission === 'write' ||
+        (g.permission === 'comment' && bisher === 'read')
+      ) {
+        ergebnis.set(g.resourceId, g.permission);
+      }
+    }
+  } catch {
+    // Grants-Abfrage blockiert niemals reguläre Vorlagen-Ladevorgänge
+  }
+  return ergebnis;
 }
 
 /**
  * Erstellt den vertrauenswürdigen ebenenübergreifenden Export-Kontext ausschließlich aus
- * vom SidelineOS-Core-Gateway verifizierten Identitäten (`ctx.user`, `ctx.club`, `ctx.team`).
+ * vom SidelineOS-Core verifizierten Identitäten:
+ * - Im `space`-Scope: aktueller Space + alle übergeordneten Breadcrumbs (Variante A) + `user` + `ctx.grants`.
+ * - Im `user`-Scope: `user` + alle aktiven `memberSpaces` + `ctx.grants`.
  */
-function baueVerifiziertenExportKontext(
-  ctx: PluginBackendKontext,
+async function baueVerifiziertenExportKontext(
+  ctx: Pick<
+    PluginBackendKontext,
+    'user' | 'space' | 'spaceBreadcrumbs' | 'memberSpaces' | 'effectiveRole' | 'grants'
+  >,
   moduleId?: string | null
-): ExportKontextFilter {
-  const clubId = ctx.club && hatClubNutzungsZugriff(ctx) ? ctx.club.id : null;
-  const teamId = clubId && ctx.team && hatTeamNutzungsZugriff(ctx) ? ctx.team.id : null;
+): Promise<ExportKontextFilter> {
+  const spaceIds = new Set<string>();
+  const memberSpaceIds = new Set((ctx.memberSpaces ?? []).map((m) => m.spaceId));
+
+  if (ctx.space?.id) {
+    // Im Space-Kontext: aktueller Space + alle übergeordneten Parent-Spaces entlang des Baum-Pfads
+    spaceIds.add(ctx.space.id);
+    for (const crumb of ctx.spaceBreadcrumbs ?? []) {
+      if (crumb.id) {
+        spaceIds.add(crumb.id);
+      }
+    }
+  } else {
+    // Im persönlichen `/me`-Scope: alle Spaces, in denen der Nutzer aktives Mitglied ist
+    for (const sid of memberSpaceIds) {
+      spaceIds.add(sid);
+    }
+  }
+
+  const grantMap = await ladeFreigegebeneGrantMap(ctx.grants);
+
   return {
     userUuid: ctx.user.uuid,
-    clubId,
-    teamId,
+    spaceIds: [...spaceIds],
+    grantedTemplateIds: [...grantMap.keys()],
     moduleId: moduleId ?? null,
   };
 }
 
+function validierePrincipalRef(raw: unknown): PrincipalRef {
+  const wert = typeof raw === 'string' ? raw.trim() : '';
+  if (!PRINCIPAL_REGEX.test(wert)) {
+    throw new PdfmeBackendFehler(
+      'Ungültiger Empfänger-Principal (erwartet user:<uuid>, space:<id> oder space-role:<id>:<rolle>).',
+      400,
+      'INVALID_PRINCIPAL'
+    );
+  }
+  return wert as PrincipalRef;
+}
+
 /**
- * Erstellt das SidelineOS-PDFme Backend-Plugin (SDK v2.0, Multi-Scope user/club/team + Cross-Plugin Export-API).
+ * Erstellt das SidelineOS-PDFme Backend-Plugin (SDK v3.0, Unified Space Model + Grants + Search + Cross-Plugin Export-API).
  * Optionale `deps` ermöglichen deterministische Tests ohne echtes Netzwerk.
  */
 export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): SidelineBackendPlugin {
@@ -255,8 +316,8 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
       }
 
       // =====================================================================
-      // 2. CROSS-PLUGIN EXPORT-API (ebenenübergreifend: user + club + team)
-      //    Erreichbar unter /me/export/*, /clubs/:clubId/export/*, /teams/:teamId/export/*
+      // 2. CROSS-PLUGIN EXPORT-API v3 (ebenenübergreifend: user + Space-Pfad + Grants)
+      //    Erreichbar unter /api/v3/plugins/pdfme/me/export/* & /spaces/:spaceId/export/*
       // =====================================================================
       if (pfad === '/export/templates' || pfad.startsWith('/export/')) {
         if (!ctx.user?.uuid) {
@@ -272,7 +333,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         // 2a) GET /export/templates?module=<pluginId>
         if (method === 'GET' && pfad === '/export/templates') {
           const rawModul = typeof req.query.module === 'string' ? req.query.module.trim() : '';
-          const exportKontext = baueVerifiziertenExportKontext(ctx, rawModul || null);
+          const exportKontext = await baueVerifiziertenExportKontext(ctx, rawModul || null);
           const templates = await listeExportTemplatesFuerKontext(ctx.db, exportKontext);
           return {
             status: 200,
@@ -280,19 +341,20 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
               module: rawModul ? rawModul.toLowerCase() : null,
               includedScopes: [
                 'user',
-                ...(exportKontext.clubId ? ['club'] : []),
-                ...(exportKontext.teamId ? ['team'] : []),
+                ...(exportKontext.spaceIds.length > 0 ? ['space'] : []),
+                ...((exportKontext.grantedTemplateIds?.length ?? 0) > 0 ? ['grants'] : []),
               ],
+              includedSpaceIds: exportKontext.spaceIds,
               templates,
             },
           };
         }
 
-        // 2b) POST /export/templates/:id/render (Direkt-PDF-Export über alle sichtbaren Ebenen)
+        // 2b) POST /export/templates/:id/render (Direkt-PDF-Export Option A)
         const exportRenderMatch = pfad.match(/^\/export\/templates\/([^/]+)\/render$/);
         if (method === 'POST' && exportRenderMatch) {
           const templateId = decodeURIComponent(exportRenderMatch[1]);
-          const exportKontext = baueVerifiziertenExportKontext(ctx);
+          const exportKontext = await baueVerifiziertenExportKontext(ctx);
           const vorhanden = await findeExportTemplateFuerKontext(ctx.db, exportKontext, templateId);
           if (!vorhanden) {
             return {
@@ -306,7 +368,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
             vorhanden.templateJson,
             vorhanden.sampleData
           );
-          const praefix = ctx.team?.slug ?? ctx.club?.slug ?? ctx.user.benutzername ?? 'export';
+          const praefix = ctx.space?.slug ?? ctx.user.benutzername ?? 'export';
           const fileNameHint =
             typeof body.fileName === 'string' && body.fileName.trim()
               ? body.fileName.trim()
@@ -315,8 +377,12 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
             template: vorhanden.templateJson,
             inputs,
             fileNameHint,
+            title: vorhanden.name,
+            author: ctx.user.vollerName || ctx.user.benutzername,
+            subject: vorhanden.description || undefined,
             now: deps.now,
           });
+          meldeMetrik(ctx, 'pdf_export_rendered');
 
           return {
             status: 200,
@@ -324,6 +390,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
               templateId: vorhanden.id,
               templateName: vorhanden.name,
               scopeType: vorhanden.scopeType,
+              spaceId: vorhanden.spaceId,
               ...gerendert,
             },
           };
@@ -343,7 +410,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
             };
           }
 
-          const exportKontext = baueVerifiziertenExportKontext(ctx);
+          const exportKontext = await baueVerifiziertenExportKontext(ctx);
           const vorhanden = await findeExportTemplateFuerKontext(ctx.db, exportKontext, templateId);
           if (!vorhanden) {
             return {
@@ -370,6 +437,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
             inputs,
             now: deps.now,
           });
+          meldeMetrik(ctx, 'pdf_handoff_created');
 
           return {
             status: 201,
@@ -378,6 +446,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
               templateId: vorhanden.id,
               templateName: vorhanden.name,
               scopeType: vorhanden.scopeType,
+              spaceId: vorhanden.spaceId,
               sourceModule: handoff.sourceModule,
               fileName: handoff.fileName,
               expiresAt: handoff.expiresAt,
@@ -386,7 +455,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           };
         }
 
-        // 2d) GET /export/handoffs/:handoffId (Handoff laden — strikt nutzergebunden & TTL-geprüft)
+        // 2d) GET /export/handoffs/:handoffId (streng nutzergebunden & TTL-geprüft)
         const handoffGetMatch = pfad.match(/^\/export\/handoffs\/([^/]+)$/);
         if (method === 'GET' && handoffGetMatch) {
           const handoffId = decodeURIComponent(handoffGetMatch[1]);
@@ -409,7 +478,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
             };
           }
 
-          const exportKontext = baueVerifiziertenExportKontext(ctx);
+          const exportKontext = await baueVerifiziertenExportKontext(ctx);
           const template = await findeExportTemplateFuerKontext(
             ctx.db,
             exportKontext,
@@ -438,7 +507,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
       }
 
       // =====================================================================
-      // 3. STANDARD-CRUD: USER-SCOPE (/me/*), CLUB-SCOPE (/clubs/:id/*) ODER TEAM-SCOPE
+      // 3. STANDARD-CRUD & GRANTS: USER-SCOPE (/me/*) ODER SPACE-SCOPE (/spaces/:id/*)
       // =====================================================================
       const istUserScope = req.scope === 'user';
 
@@ -452,21 +521,15 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         };
       }
 
-      if (!istUserScope && !ctx.club) {
+      if (!istUserScope && !ctx.space) {
         return {
           status: 400,
           body: {
-            fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Vereins-Kontext erforderlich.',
-            code: 'CLUB_CONTEXT_REQUIRED',
+            fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Space-Kontext erforderlich.',
+            code: 'SPACE_CONTEXT_REQUIRED',
           },
         };
       }
-
-      // Unterscheidung im Club-Scope:
-      // - Mit expliziter teamId (z. B. Settings-Panel /admin/club/pdfme-templates) => Team-Scope
-      // - Ohne teamId (echte Vereins-Ebene) => Club-Scope
-      const expliziteTeamId = istUserScope ? null : loeseExpliziteTeamIdAuf(req, ctx, body);
-      const istEchterClubScope = req.scope === 'club' && !expliziteTeamId;
 
       let ziel: TemplateScopeZiel;
       let dateiPraefix: string;
@@ -478,60 +541,61 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         dateiPraefix = ctx.user.benutzername || 'mein-dokument';
         darfVerwalten = true;
         isReadOnly = false;
-      } else if (istEchterClubScope) {
-        if (!hatClubNutzungsZugriff(ctx)) {
-          return {
-            status: 403,
-            body: {
-              fehler: 'Keine Berechtigung für den Zugriff auf Vereins-PDF-Templates.',
-              code: 'CLUB_ACCESS_REQUIRED',
-            },
-          };
-        }
-        ziel = { scopeType: 'club', clubId: ctx.club!.id };
-        dateiPraefix = ctx.club!.slug || ctx.club!.id;
-        darfVerwalten = hatClubAdminZugriff(ctx);
-        isReadOnly = !darfVerwalten;
       } else {
-        if (!hatTeamNutzungsZugriff(ctx)) {
+        if (!hatSpaceNutzungsZugriff(ctx)) {
           return {
             status: 403,
             body: {
-              fehler: 'Keine Berechtigung für den Zugriff auf Team-PDF-Templates.',
-              code: 'TEAM_ACCESS_REQUIRED',
+              fehler: 'Keine Berechtigung für den Zugriff auf PDF-Templates in diesem Space.',
+              code: 'SPACE_ACCESS_REQUIRED',
             },
           };
         }
-        if (!expliziteTeamId) {
-          return {
-            status: 400,
-            body: {
-              fehler: 'Für die Verwaltung von PDF-Templates ist ein aktiver Team-Kontext erforderlich.',
-              code: 'TEAM_CONTEXT_REQUIRED',
-            },
-          };
-        }
-        ziel = { scopeType: 'team', clubId: ctx.club!.id, teamId: expliziteTeamId };
-        dateiPraefix = ctx.team?.slug ?? expliziteTeamId;
-        darfVerwalten = hatTeamAdminZugriff(ctx);
-        isReadOnly = istArchiviertReadOnly(ctx) || !darfVerwalten;
+        ziel = { scopeType: 'space', spaceId: ctx.space!.id };
+        dateiPraefix = ctx.space!.slug || ctx.space!.id;
+        darfVerwalten = hatSpaceAdminZugriff(ctx);
+        isReadOnly =
+          Boolean(ctx.isReadOnly) ||
+          ctx.space!.status === 'ARCHIVED' ||
+          ctx.space!.status === 'LOCKED' ||
+          !darfVerwalten;
       }
 
       const nurFreigegebene = !istUserScope && !darfVerwalten;
       const canDesign =
-        darfVerwalten && (ziel.scopeType !== 'team' || !istArchiviertReadOnly(ctx));
+        darfVerwalten &&
+        (ziel.scopeType === 'user' ||
+          (!ctx.isReadOnly &&
+            ctx.space?.status !== 'ARCHIVED' &&
+            ctx.space?.status !== 'LOCKED'));
 
-      // Katalog-Vorlagen durchsuchen: im User-Scope für den Besitzer, im Club/Team-Scope nur für Admins
+      // 3a) Geteilte Vorlagen über Core Principal-Grants (`ctx.grants`)
+      if (method === 'GET' && pfad === '/templates/shared') {
+        const grantMap = await ladeFreigegebeneGrantMap(ctx.grants);
+        const alleGeteilt = await listeTemplatesNachIds(ctx.db, [...grantMap.keys()], grantMap);
+        // Eigene Vorlagen des aktiven Scopes ausblenden, damit nichts doppelt erscheint
+        const gefiltert = alleGeteilt.filter((t) => {
+          if (ziel.scopeType === 'user') {
+            return !(t.scopeType === 'user' && t.ownerUserUuid === ziel.ownerUserUuid);
+          }
+          return !(t.scopeType === 'space' && t.spaceId === ziel.spaceId);
+        });
+        return {
+          status: 200,
+          body: {
+            templates: gefiltert,
+          },
+        };
+      }
+
+      // 3b) Katalog-Vorlagen durchsuchen
       if (method === 'GET' && pfad === '/catalog-templates') {
         if (!darfVerwalten) {
           return {
             status: 403,
             body: {
-              fehler:
-                ziel.scopeType === 'club'
-                  ? 'Nur Vereinsadministratoren dürfen Katalog-Vorlagen für den Verein durchsuchen.'
-                  : 'Nur Team- oder Vereinsadministratoren dürfen Katalog-Vorlagen durchsuchen.',
-              code: ziel.scopeType === 'club' ? 'CLUB_ADMIN_REQUIRED' : 'TEAM_ADMIN_REQUIRED',
+              fehler: 'Nur Space-Administratoren dürfen Katalog-Vorlagen durchsuchen.',
+              code: 'SPACE_ADMIN_REQUIRED',
             },
           };
         }
@@ -539,11 +603,17 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         return { status: 200, body: ergebnis };
       }
 
-      // Serverseitiger PDF-Render-Endpunkt im aktiven Scope
+      // 3c) Serverseitiger PDF-Render-Endpunkt (erlaubt auch per Grant geteilte Vorlagen)
       const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
       if (method === 'POST' && renderMatch) {
         const templateId = decodeURIComponent(renderMatch[1]);
-        const vorhanden = await holeTemplate(ctx.db, ziel, templateId, { nurFreigegebene }, deps);
+        let vorhanden = await holeTemplate(ctx.db, ziel, templateId, { nurFreigegebene }, deps);
+        if (!vorhanden && ctx.grants) {
+          const perGrantErlaubt = await ctx.grants.canCurrentUserAccess('template', templateId, 'read');
+          if (perGrantErlaubt) {
+            vorhanden = await holeTemplateNachId(ctx.db, templateId);
+          }
+        }
         if (!vorhanden) {
           return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
         }
@@ -561,8 +631,12 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           template: vorhanden.templateJson,
           inputs,
           fileNameHint,
+          title: vorhanden.name,
+          author: ctx.user.vollerName || ctx.user.benutzername,
+          subject: vorhanden.description || undefined,
           now: deps.now,
         });
+        meldeMetrik(ctx, 'pdf_rendered');
 
         return {
           status: 200,
@@ -574,7 +648,86 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         };
       }
 
-      // Templates auflisten (Mitglieder erhalten nur freigegebene Club-/Team-Templates)
+      // 3d) Principal-Grants pro Template verwalten (erfordert Besitzer im User-Scope oder SPACE_ADMIN)
+      const grantsMatch = pfad.match(/^\/templates\/([^/]+)\/grants$/);
+      if (grantsMatch) {
+        const templateId = decodeURIComponent(grantsMatch[1]);
+        if (!darfVerwalten) {
+          return {
+            status: 403,
+            body: {
+              fehler: 'Nur Vorlagen-Besitzer oder Space-Administratoren dürfen Freigaben verwalten.',
+              code: 'SPACE_ADMIN_REQUIRED',
+            },
+          };
+        }
+        if (!ctx.grants) {
+          return {
+            status: 503,
+            body: {
+              fehler: 'Principal-Freigaben (grants:manage) sind vom Core aktuell nicht verfügbar.',
+              code: 'GRANTS_UNAVAILABLE',
+            },
+          };
+        }
+
+        const vorhanden = await holeTemplate(ctx.db, ziel, templateId, {}, deps);
+        if (!vorhanden) {
+          return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
+        }
+
+        if (method === 'GET') {
+          const grants = await ctx.grants.listForResource('template', templateId);
+          return { status: 200, body: { grants } };
+        }
+
+        const sperre = pruefeSchreibzugriff(ctx, ziel.scopeType);
+        if (sperre) return sperre;
+
+        if (method === 'POST') {
+          const grantee = validierePrincipalRef(body.grantee);
+          const rawPermission =
+            typeof body.permission === 'string' ? (body.permission.trim() as GrantPermission) : 'read';
+          if (!ERLAUBTE_GRANT_RECHTE.has(rawPermission)) {
+            return {
+              status: 400,
+              body: { fehler: 'Ungültige Grant-Berechtigung (read/comment/write).', code: 'INVALID_PERMISSION' },
+            };
+          }
+          const expiresAt =
+            typeof body.expiresAt === 'string' && body.expiresAt.trim()
+              ? body.expiresAt.trim()
+              : null;
+
+          const grant = await ctx.grants.grant({
+            resourceType: 'template',
+            resourceId: templateId,
+            grantee,
+            permission: rawPermission,
+            expiresAt,
+          });
+          meldeMetrik(ctx, 'template_shared');
+          return { status: 201, body: { grant } };
+        }
+
+        if (method === 'DELETE') {
+          const rawGrantee =
+            typeof body.grantee === 'string'
+              ? body.grantee
+              : typeof req.query.grantee === 'string'
+                ? req.query.grantee
+                : '';
+          const grantee = validierePrincipalRef(rawGrantee);
+          const revoked = await ctx.grants.revoke({
+            resourceType: 'template',
+            resourceId: templateId,
+            grantee,
+          });
+          return { status: 200, body: { revoked } };
+        }
+      }
+
+      // 3e) Templates auflisten
       if (method === 'GET' && (pfad === '/' || pfad === '/templates')) {
         const templates = await listeTemplates(ctx.db, ziel, { nurFreigegebene }, deps);
         return {
@@ -584,15 +737,28 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
             isReadOnly,
             canDesign,
             scopeType: ziel.scopeType,
+            spaceStatus: ctx.space?.status ?? null,
+            lockInfo: ctx.lockInfo ?? null,
           },
         };
       }
 
-      // Einzelnes Template lesen
+      // 3f) Einzelnes Template lesen (inkl. per Grant geteilte Vorlagen)
       const getSingleMatch = method === 'GET' ? pfad.match(/^\/templates\/([^/]+)$/) : null;
       if (getSingleMatch) {
         const templateId = decodeURIComponent(getSingleMatch[1]);
-        const template = await holeTemplate(ctx.db, ziel, templateId, { nurFreigegebene }, deps);
+        let template = await holeTemplate(ctx.db, ziel, templateId, { nurFreigegebene }, deps);
+        let sharedViaGrant = false;
+        if (!template && ctx.grants) {
+          const perGrantErlaubt = await ctx.grants.canCurrentUserAccess('template', templateId, 'read');
+          if (perGrantErlaubt) {
+            template = await holeTemplateNachId(ctx.db, templateId);
+            if (template) {
+              template = { ...template, sharedViaGrant: true, grantPermission: 'read' };
+              sharedViaGrant = true;
+            }
+          }
+        }
         if (!template) {
           return { status: 404, body: { fehler: 'Template nicht gefunden.', code: 'TEMPLATE_NOT_FOUND' } };
         }
@@ -600,8 +766,8 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           status: 200,
           body: {
             template,
-            isReadOnly,
-            canDesign,
+            isReadOnly: sharedViaGrant ? true : isReadOnly,
+            canDesign: sharedViaGrant ? false : canDesign,
             scopeType: ziel.scopeType,
           },
         };
@@ -612,16 +778,13 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         return {
           status: 403,
           body: {
-            fehler:
-              ziel.scopeType === 'club'
-                ? 'Nur Vereinsadministratoren dürfen Vereins-PDF-Templates bearbeiten.'
-                : 'Nur Team- oder Vereinsadministratoren dürfen Team-PDF-Templates bearbeiten.',
-            code: ziel.scopeType === 'club' ? 'CLUB_ADMIN_REQUIRED' : 'TEAM_ADMIN_REQUIRED',
+            fehler: 'Nur Space-Administratoren dürfen PDF-Templates in diesem Space bearbeiten.',
+            code: 'SPACE_ADMIN_REQUIRED',
           },
         };
       }
 
-      // Neues Template erstellen (Team- & Club-Templates starten als Entwurf: published = false)
+      // 3g) Neues Template erstellen
       if (method === 'POST' && pfad === '/templates') {
         const sperre = pruefeSchreibzugriff(ctx, ziel.scopeType);
         if (sperre) return sperre;
@@ -639,10 +802,11 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           published: body.published,
           targetModules: body.targetModules,
         });
+        meldeMetrik(ctx, 'template_created');
         return { status: 201, body: { template } };
       }
 
-      // Copy-on-Import aus dem Katalog
+      // 3h) Copy-on-Import aus dem Katalog
       if (method === 'POST' && pfad === '/templates/import-catalog') {
         const sperre = pruefeSchreibzugriff(ctx, ziel.scopeType);
         if (sperre) return sperre;
@@ -673,10 +837,11 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
           },
           deps
         );
+        meldeMetrik(ctx, 'template_imported_catalog');
         return { status: 201, body: { template } };
       }
 
-      // Presigned Storage-URL für Base-PDF oder Custom-Fonts (storage:user-rw / storage:club-rw / storage:team-rw)
+      // 3i) Presigned Storage-URL für Base-PDF oder Custom-Fonts (`storage:user-rw` / `storage:space-rw`)
       const presignMatch = pfad.match(/^\/templates\/([^/]+)\/storage-presign$/);
       if (method === 'POST' && presignMatch) {
         const templateId = decodeURIComponent(presignMatch[1]);
@@ -748,7 +913,7 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         return { status: 200, body: { ...signed, objectPath } };
       }
 
-      // Einzelnes Template aktualisieren / löschen
+      // 3j) Einzelnes Template aktualisieren / löschen
       const tplMatch = pfad.match(/^\/templates\/([^/]+)$/);
       if (tplMatch) {
         const templateId = decodeURIComponent(tplMatch[1]);
@@ -801,6 +966,37 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
     }
   };
 
+  const searchEntities: NonNullable<SidelineBackendPlugin['searchEntities']> = async (
+    query,
+    searchCtx
+  ): Promise<readonly PluginSearchResultItem[]> => {
+    const bereinigt = query.trim();
+    if (!bereinigt) return [];
+    const suchSpaceIds = new Set<string>(
+      (searchCtx.memberSpaces ?? []).map((m) => m.spaceId).filter(Boolean)
+    );
+    if (searchCtx.space?.id) {
+      suchSpaceIds.add(searchCtx.space.id);
+    }
+    const grantMap = await ladeFreigegebeneGrantMap(searchCtx.grants);
+    const kontext: ExportKontextFilter = {
+      userUuid: searchCtx.user.uuid,
+      spaceIds: [...suchSpaceIds],
+      grantedTemplateIds: [...grantMap.keys()],
+      moduleId: null,
+    };
+    const treffer = await sucheSichtbareTemplates(searchCtx.db, kontext, bereinigt, 10);
+    return treffer.map((t) => ({
+      id: t.id,
+      entityType: 'template',
+      title: t.name,
+      subtitle: t.description || `Kategorie: ${t.category}`,
+      uri: `sideline://pdfme/template/${encodeURIComponent(t.id)}`,
+      spaceId: t.spaceId,
+      badge: t.scopeType === 'user' ? 'Persönlich' : 'Space',
+    }));
+  };
+
   return {
     manifest: manifest as PluginManifest,
     migrations: [
@@ -816,8 +1012,13 @@ export function erstellePdfmeBackendPlugin(deps: PdfmeServerDeps = {}): Sideline
         name: '003_club_scope_and_module_export.sql',
         sql: sql003,
       },
+      {
+        name: '004_unified_space_scope.sql',
+        sql: sql004,
+      },
     ],
     handleRequest,
+    searchEntities,
   };
 }
 

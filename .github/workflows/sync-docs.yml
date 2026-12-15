@@ -1,0 +1,73 @@
+name: Sync Docs to SidelineOS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - 'plugin.json'
+      - 'package.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync-docs:
+    runs-on: ubuntu-latest
+    env:
+      DOC_SLUG: pdfme
+      TARGET_REPO: moritztw/SidelineOS
+
+    steps:
+      - name: Quell-Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Export-Verzeichnis & meta.json erzeugen
+        run: |
+          mkdir -p _docs_export/docs
+          cp README.md _docs_export/README.md
+          cp -R docs/. _docs_export/docs/
+
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            const meta = {
+              slug: process.env.DOC_SLUG,
+              pluginId: manifest.id,
+              name: manifest.name,
+              version: manifest.version,
+              sdkVersion: manifest.sdkVersion,
+              catalogCategory: manifest.catalogCategory,
+              repository: process.env.GITHUB_REPOSITORY,
+              syncedAt: new Date().toISOString()
+            };
+            fs.writeFileSync("_docs_export/meta.json", JSON.stringify(meta, null, 2) + "\n");
+          '
+
+      - name: Zentrales Doku-Repository auschecken
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TARGET_REPO }}
+          token: ${{ secrets.DOCS_SYNC_TOKEN }}
+          path: _target_docs
+
+      - name: Dokumentation synchronisieren (rsync --delete)
+        run: |
+          mkdir -p "_target_docs/content/${DOC_SLUG}"
+          rsync -a --delete _docs_export/ "_target_docs/content/${DOC_SLUG}/"
+
+      - name: Änderungen committen und pushen
+        working-directory: _target_docs
+        run: |
+          git config user.name "sidelineos-docs-bot"
+          git config user.email "bot@sidelineos.local"
+          git add "content/${DOC_SLUG}"
+          if git diff --staged --quiet; then
+            echo "Keine Dokumentationsänderungen vorhanden."
+            exit 0
+          fi
+          git commit -m "docs(${DOC_SLUG}): Dokumentation aus ${GITHUB_REPOSITORY} synchronisiert"
+          git push

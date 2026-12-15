@@ -2,6 +2,7 @@ import type { Template } from '@pdfme/common';
 import { generate } from '@pdfme/generator';
 import {
   PDFME_SCHEMA_PLUGINS,
+  bauePdfGeneratorOptionen,
   baueSicherenPdfDateinamen,
   erstelleVorschauInputs,
   fuelleInputDatensatzMitDefaults,
@@ -84,19 +85,29 @@ export function validiereUndNormalisiereRenderInputs(
 }
 
 /**
- * Rendert ein Team-Template serverseitig mit @pdfme/generator zu einem PDF-Dokument.
+ * Rendert ein Template serverseitig mit @pdfme/generator zu einem PDF-Dokument inkl. Metadaten.
  */
 export async function rendereTeamTemplatePdf(params: {
   template: Template;
   inputs: Record<string, string>[];
   fileNameHint: string;
+  title?: string;
+  author?: string;
+  subject?: string;
   now?: () => Date;
 }): Promise<ServerPdfRenderErgebnis> {
   const geklont = structuredClone(params.template);
+  const options = bauePdfGeneratorOptionen({
+    title: params.title ?? params.fileNameHint,
+    author: params.author,
+    subject: params.subject,
+  });
+
   const pdfBytes = await generate({
     template: geklont,
     inputs: params.inputs,
     plugins: PDFME_SCHEMA_PLUGINS,
+    options,
   });
 
   const buffer = Buffer.from(pdfBytes);

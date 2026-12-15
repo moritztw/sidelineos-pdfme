@@ -1,9 +1,16 @@
 import type { Template } from '@pdfme/common';
+import type {
+  GrantPermission,
+  PrincipalRef,
+  ResourceGrantRecord,
+  SpaceLockInfo,
+  SpaceStatus,
+} from '@sidelineos/plugin-sdk';
 import type { KatalogKategorie, KatalogTemplateEintrag } from '../shared/catalogContract.ts';
 import type { TemplateFeldInfo } from '../shared/pdfmePlugins.ts';
 
 export type ApiFetchFn = (subPfad: string, init?: RequestInit) => Promise<Response>;
-export type TemplateScopeTypDto = 'user' | 'club' | 'team';
+export type TemplateScopeTypDto = 'user' | 'space';
 
 export interface KatalogQuelleDto {
   id: string;
@@ -28,8 +35,7 @@ export interface TeamTemplateDto {
   id: string;
   scopeType: TemplateScopeTypDto;
   ownerUserUuid: string | null;
-  clubId: string | null;
-  teamId: string | null;
+  spaceId: string | null;
   published: boolean;
   targetModules: string[];
   name: string;
@@ -48,11 +54,15 @@ export interface TeamTemplateDto {
   updatedBy: string;
   createdAt: string;
   updatedAt: string;
+  sharedViaGrant?: boolean;
+  grantPermission?: GrantPermission;
 }
 
 export interface ExportTemplateDto {
   id: string;
   scopeType: TemplateScopeTypDto;
+  spaceId: string | null;
+  sharedViaGrant: boolean;
   name: string;
   description: string;
   category: KatalogKategorie;
@@ -68,6 +78,7 @@ export interface ExportHandoffErgebnisDto {
   templateId: string;
   templateName: string;
   scopeType: TemplateScopeTypDto;
+  spaceId: string | null;
   sourceModule: string;
   fileName: string | null;
   expiresAt: string;
@@ -105,19 +116,27 @@ export const KATEGORIE_LABELS: Record<KatalogKategorie, string> = {
 
 export const SCOPE_LABELS: Record<TemplateScopeTypDto, string> = {
   user: 'Persönlich',
-  club: 'Verein',
-  team: 'Team',
+  space: 'Space',
 };
 
 export class PdfmeApiFehler extends Error {
   readonly status: number;
   readonly code: string;
+  readonly lockOwnerNode?: string | null;
+  readonly lockExpiresAt?: string | null;
 
-  constructor(nachricht: string, status: number, code = 'API_ERROR') {
+  constructor(
+    nachricht: string,
+    status: number,
+    code = 'API_ERROR',
+    lockInfo?: { lockOwnerNode?: string | null; lockExpiresAt?: string | null }
+  ) {
     super(nachricht);
     this.name = 'PdfmeApiFehler';
     this.status = status;
     this.code = code;
+    this.lockOwnerNode = lockInfo?.lockOwnerNode;
+    this.lockExpiresAt = lockInfo?.lockExpiresAt;
   }
 }
 
@@ -150,7 +169,10 @@ async function apiJson<T>(
           ? obj.error
           : `Anfrage fehlgeschlagen (HTTP ${res.status}).`;
     const code = typeof obj.code === 'string' ? obj.code : 'HTTP_ERROR';
-    throw new PdfmeApiFehler(meldung, res.status, code);
+    throw new PdfmeApiFehler(meldung, res.status, code, {
+      lockOwnerNode: typeof obj.lockOwnerNode === 'string' ? obj.lockOwnerNode : null,
+      lockExpiresAt: typeof obj.lockExpiresAt === 'string' ? obj.lockExpiresAt : null,
+    });
   }
 
   return payload as T;
@@ -236,30 +258,72 @@ export async function ladeKatalogTemplatesApi(
 }
 
 // =============================================================================
-// User-/Club-/Team-Scope API
+// User- & Space-Scope API (/api/v3/plugins/pdfme/me/* & /spaces/:spaceId/*)
 // =============================================================================
 
-function mitTeamQuery(pfad: string, teamId?: string): string {
-  if (!teamId) return pfad;
-  const sep = pfad.includes('?') ? '&' : '?';
-  return `${pfad}${sep}teamId=${encodeURIComponent(teamId)}`;
-}
-
-export async function ladeTeamTemplatesApi(
-  apiFetch: ApiFetchFn,
-  teamId?: string
-): Promise<{
+export async function ladeTeamTemplatesApi(apiFetch: ApiFetchFn): Promise<{
   templates: TeamTemplateDto[];
   isReadOnly: boolean;
   canDesign?: boolean;
   scopeType?: TemplateScopeTypDto;
+  spaceStatus?: SpaceStatus | null;
+  lockInfo?: SpaceLockInfo | null;
 }> {
-  return apiJson<{
-    templates: TeamTemplateDto[];
-    isReadOnly: boolean;
-    canDesign?: boolean;
-    scopeType?: TemplateScopeTypDto;
-  }>(apiFetch, mitTeamQuery('/templates', teamId));
+  return apiJson(apiFetch, '/templates');
+}
+
+export async function ladeGeteilteTemplatesApi(
+  apiFetch: ApiFetchFn
+): Promise<TeamTemplateDto[]> {
+  const data = await apiJson<{ templates: TeamTemplateDto[] }>(apiFetch, '/templates/shared');
+  return data.templates ?? [];
+}
+
+export async function ladeTemplateGrantsApi(
+  apiFetch: ApiFetchFn,
+  templateId: string
+): Promise<ResourceGrantRecord[]> {
+  const data = await apiJson<{ grants: ResourceGrantRecord[] }>(
+    apiFetch,
+    `/templates/${encodeURIComponent(templateId)}/grants`
+  );
+  return data.grants ?? [];
+}
+
+export async function erstelleTemplateGrantApi(
+  apiFetch: ApiFetchFn,
+  templateId: string,
+  payload: {
+    grantee: PrincipalRef;
+    permission?: GrantPermission;
+    expiresAt?: string | null;
+  }
+): Promise<ResourceGrantRecord> {
+  const data = await apiJson<{ grant: ResourceGrantRecord }>(
+    apiFetch,
+    `/templates/${encodeURIComponent(templateId)}/grants`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.grant;
+}
+
+export async function entzieheTemplateGrantApi(
+  apiFetch: ApiFetchFn,
+  templateId: string,
+  grantee: PrincipalRef
+): Promise<boolean> {
+  const data = await apiJson<{ revoked: boolean }>(
+    apiFetch,
+    `/templates/${encodeURIComponent(templateId)}/grants`,
+    {
+      method: 'DELETE',
+      body: JSON.stringify({ grantee }),
+    }
+  );
+  return Boolean(data.revoked);
 }
 
 export async function erstelleTeamTemplateApi(
@@ -273,17 +337,12 @@ export async function erstelleTeamTemplateApi(
     sampleData?: Record<string, string>[];
     published?: boolean;
     targetModules?: string[];
-  },
-  teamId?: string
+  }
 ): Promise<TeamTemplateDto> {
-  const data = await apiJson<{ template: TeamTemplateDto }>(
-    apiFetch,
-    mitTeamQuery('/templates', teamId),
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }
-  );
+  const data = await apiJson<{ template: TeamTemplateDto }>(apiFetch, '/templates', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
   return data.template;
 }
 
@@ -299,12 +358,11 @@ export async function aktualisiereTeamTemplateApi(
     sampleData?: Record<string, string>[];
     published?: boolean;
     targetModules?: string[];
-  },
-  teamId?: string
+  }
 ): Promise<TeamTemplateDto> {
   const data = await apiJson<{ template: TeamTemplateDto }>(
     apiFetch,
-    mitTeamQuery(`/templates/${encodeURIComponent(templateId)}`, teamId),
+    `/templates/${encodeURIComponent(templateId)}`,
     {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -315,12 +373,11 @@ export async function aktualisiereTeamTemplateApi(
 
 export async function loescheTeamTemplateApi(
   apiFetch: ApiFetchFn,
-  templateId: string,
-  teamId?: string
+  templateId: string
 ): Promise<void> {
   await apiJson<{ deleted: boolean }>(
     apiFetch,
-    mitTeamQuery(`/templates/${encodeURIComponent(templateId)}`, teamId),
+    `/templates/${encodeURIComponent(templateId)}`,
     { method: 'DELETE' }
   );
 }
@@ -329,6 +386,7 @@ export interface RenderErgebnisDto {
   templateId: string;
   templateName: string;
   scopeType?: TemplateScopeTypDto;
+  spaceId?: string | null;
   mimeType: 'application/pdf';
   fileName: string;
   byteLength: number;
@@ -344,12 +402,11 @@ export async function importiereKatalogTemplateApi(
     catalogTemplateId: string;
     name?: string;
     targetModules?: string[];
-  },
-  teamId?: string
+  }
 ): Promise<TeamTemplateDto> {
   const data = await apiJson<{ template: TeamTemplateDto }>(
     apiFetch,
-    mitTeamQuery('/templates/import-catalog', teamId),
+    '/templates/import-catalog',
     {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -361,12 +418,11 @@ export async function importiereKatalogTemplateApi(
 export async function rendereTemplateUeberServerApi(
   apiFetch: ApiFetchFn,
   templateId: string,
-  payload: { inputs?: Record<string, unknown>[]; fileName?: string } = {},
-  teamId?: string
+  payload: { inputs?: Record<string, unknown>[]; fileName?: string } = {}
 ): Promise<RenderErgebnisDto> {
   return apiJson<RenderErgebnisDto>(
     apiFetch,
-    mitTeamQuery(`/templates/${encodeURIComponent(templateId)}/render`, teamId),
+    `/templates/${encodeURIComponent(templateId)}/render`,
     {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -375,7 +431,7 @@ export async function rendereTemplateUeberServerApi(
 }
 
 // =============================================================================
-// Cross-Plugin Export-API (ebenenübergreifend: user + club + team)
+// Cross-Plugin Export-API v3 (ebenenübergreifend: user + Space-Pfad + Grants)
 // =============================================================================
 
 export async function ladeExportTemplatesApi(
@@ -383,15 +439,12 @@ export async function ladeExportTemplatesApi(
   moduleId?: string
 ): Promise<{
   module: string | null;
-  includedScopes: TemplateScopeTypDto[];
+  includedScopes: string[];
+  includedSpaceIds: string[];
   templates: ExportTemplateDto[];
 }> {
   const query = moduleId ? `?module=${encodeURIComponent(moduleId)}` : '';
-  return apiJson<{
-    module: string | null;
-    includedScopes: TemplateScopeTypDto[];
-    templates: ExportTemplateDto[];
-  }>(apiFetch, `/export/templates${query}`);
+  return apiJson(apiFetch, `/export/templates${query}`);
 }
 
 export async function rendereExportTemplateApi(

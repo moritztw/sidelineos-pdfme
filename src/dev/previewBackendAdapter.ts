@@ -1,11 +1,15 @@
 import type { Template } from '@pdfme/common';
 import { generate } from '@pdfme/generator';
 import type {
-  ClubKontext,
-  ClubRolle,
-  TeamKontext,
-  TeamRolle,
   BenutzerKonto,
+  GrantPermission,
+  MemberSpaceSummary,
+  PluginSearchResultItem,
+  PrincipalRef,
+  ResourceGrantRecord,
+  SpaceBreadcrumbEintrag,
+  SpaceKontext,
+  SpaceRolle,
 } from '@sidelineos/plugin-sdk';
 import starterCatalog from '../../catalog-repo/catalog.json';
 import rosterTemplate from '../../catalog-repo/templates/roster-default/template.json';
@@ -24,6 +28,7 @@ import {
 } from '../shared/catalogContract.ts';
 import {
   PDFME_SCHEMA_PLUGINS,
+  bauePdfGeneratorOptionen,
   baueSicherenPdfDateinamen,
   erstelleVorschauInputs,
   extrahiereTemplateFelder,
@@ -40,6 +45,9 @@ import type {
 
 const STARTER_KATALOG_URL =
   'https://raw.githubusercontent.com/moritztw/sidelineos-pdfme-catalog/main/catalog.json';
+
+const PRINCIPAL_REGEX =
+  /^(user:[a-zA-Z0-9._-]{1,128}|space:[a-zA-Z0-9._-]{1,128}|space-role:[a-zA-Z0-9._-]{1,128}:(SPACE_ADMIN|STAFF|MEMBER|GUEST))$/;
 
 const STARTER_ASSETS: Record<
   string,
@@ -64,6 +72,15 @@ interface QuelleEintrag extends KatalogQuelleDto {
 }
 
 type HandoffEintrag = ExportHandoffDetailDto['handoff'];
+
+export interface VorschauKontextKonfig {
+  scope: 'user' | 'space' | 'system';
+  space: SpaceKontext | null;
+  spaceBreadcrumbs: SpaceBreadcrumbEintrag[];
+  memberSpaces: readonly MemberSpaceSummary[];
+  user: BenutzerKonto;
+  effectiveRole: SpaceRolle | null;
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -112,8 +129,8 @@ function erzeugeUuidV4Like(): string {
 }
 
 /**
- * Browser-seitiger In-Memory-Backend-Adapter ausschließlich für die lokale AI-Studio-Vorschau (App.tsx).
- * Spiegelt den exakten Multi-Scope-Vertrag (user / club / team / system + Cross-Plugin Export-API) aus src/server.ts wider.
+ * Browser-seitiger In-Memory-Backend-Adapter für die lokale Vorschau (SDK v3.0 — Unified Space Model).
+ * Spiegelt Space-Hierarchie, Archiv/Lock-Guards, Principal-Grants, Suche und v3-Export exakt aus src/server.ts wider.
  */
 export function erstelleVorschauBackendStore() {
   const jetzt = new Date().toISOString();
@@ -141,12 +158,12 @@ export function erstelleVorschauBackendStore() {
       id: 'tpl-demo-user-personal',
       scopeType: 'user',
       ownerUserUuid: 'user-coach-1',
-      clubId: null,
-      teamId: null,
+      spaceId: null,
       published: true,
       targetModules: ['playbook'],
       name: 'Mein persönliches Playbook-Blatt',
-      description: 'Private Vorlage im persönlichen Bereich — im Playbook-Export nur für dich sichtbar.',
+      description:
+        'Private Vorlage im persönlichen Bereich — zusätzlich per Principal-Grant mit Offense-Unit geteilt.',
       category: 'playbook',
       domain: 'playbook',
       templateJson: structuredClone(STARTER_ASSETS['playbook-page'].template),
@@ -163,15 +180,15 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
-      id: 'tpl-demo-club-playbook',
-      scopeType: 'club',
+      id: 'tpl-demo-verein-playbook',
+      scopeType: 'space',
       ownerUserUuid: null,
-      clubId: 'club-lions',
-      teamId: null,
+      spaceId: 'spc-verein',
       published: true,
       targetModules: ['playbook'],
       name: 'Lions Vereins-Playbook (Offiziell)',
-      description: 'Vereinsweit freigegebene Vorlage — für alle Teams im Playbook-Export verfügbar.',
+      description:
+        'Vereinsweit freigegebene Vorlage (Depth 0) — über Space-Breadcrumbs auch in Herren-Team & Offense-Unit exportierbar.',
       category: 'playbook',
       domain: 'playbook',
       templateJson: structuredClone(STARTER_ASSETS['playbook-page'].template),
@@ -188,15 +205,14 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
-      id: 'tpl-demo-club-draft',
-      scopeType: 'club',
+      id: 'tpl-demo-verein-draft',
+      scopeType: 'space',
       ownerUserUuid: null,
-      clubId: 'club-lions',
-      teamId: null,
+      spaceId: 'spc-verein',
       published: false,
       targetModules: ['roster', 'attendance'],
       name: 'Vereins-Kaderbogen (Entwurf)',
-      description: 'Vereins-Entwurf — erst nach Freigabe durch Vereins-Admins für Mitglieder & Export sichtbar.',
+      description: 'Entwurf im Vereins-Space — erst nach Freigabe für Mitglieder & Exporte sichtbar.',
       category: 'roster',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['roster-default'].template),
@@ -213,15 +229,15 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
-      id: 'tpl-demo-seniors-roster',
-      scopeType: 'team',
+      id: 'tpl-demo-herren-roster',
+      scopeType: 'space',
       ownerUserUuid: null,
-      clubId: 'club-lions',
-      teamId: 'team-seniors',
+      spaceId: 'spc-herren',
       published: true,
       targetModules: ['roster', 'playbook'],
-      name: 'Kaderliste Seniors (Saison 2026)',
-      description: 'Freigegebene Team-Vorlage — im Team-Ausfüllmodus sowie für Kader/Playbook-Export nutzbar.',
+      name: 'Kaderliste Herren-Team (Saison 2026)',
+      description:
+        'Freigegebene Vorlage im Herren-Team (Depth 1) — erbt nach unten in die Offense-Unit.',
       category: 'roster',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['roster-default'].template),
@@ -238,15 +254,14 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
-      id: 'tpl-demo-seniors-draft',
-      scopeType: 'team',
+      id: 'tpl-demo-herren-draft',
+      scopeType: 'space',
       ownerUserUuid: null,
-      clubId: 'club-lions',
-      teamId: 'team-seniors',
+      spaceId: 'spc-herren',
       published: false,
       targetModules: ['attendance', 'gameday'],
       name: 'Spieltags-Checkliste (Entwurf)',
-      description: 'Noch nicht freigegeben — erst nach Freigabe für Team-Mitglieder und Exporte sichtbar.',
+      description: 'Noch nicht freigegeben — erst nach Freigabe durch Space-Admins sichtbar.',
       category: 'gameday',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['gameday-sheet'].template),
@@ -263,15 +278,39 @@ export function erstelleVorschauBackendStore() {
       updatedAt: jetzt,
     },
     {
-      id: 'tpl-demo-u19-archive',
-      scopeType: 'team',
+      id: 'tpl-demo-offense-gameday',
+      scopeType: 'space',
       ownerUserUuid: null,
-      clubId: 'club-lions',
-      teamId: 'team-u19-2025',
+      spaceId: 'spc-offense',
+      published: true,
+      targetModules: ['gameday', 'playbook'],
+      name: 'Offense Call-Sheet (Unit-Ebene)',
+      description: 'Spezialvorlage der Offense-Unit (Depth 2) für Spieltag und Playbook-Export.',
+      category: 'gameday',
+      domain: 'playbook',
+      templateJson: structuredClone(STARTER_ASSETS['gameday-sheet'].template),
+      sampleData: structuredClone(STARTER_ASSETS['gameday-sheet'].sampleData),
+      basePdfStorageKey: null,
+      catalogSourceId: 'official',
+      catalogTemplateId: 'gameday-sheet',
+      catalogVersion: '1.0.0',
+      catalogLatestVersion: '1.0.0',
+      updateVerfuegbar: false,
+      createdBy: 'user-coach-1',
+      updatedBy: 'user-coach-1',
+      createdAt: jetzt,
+      updatedAt: jetzt,
+    },
+    {
+      id: 'tpl-demo-archiv-gameday',
+      scopeType: 'space',
+      ownerUserUuid: null,
+      spaceId: 'spc-archiv',
       published: true,
       targetModules: ['gameday'],
       name: 'U19 Spieltagsbogen 2025',
-      description: 'Archivierte Vorlage der vergangenen Saison (schreibgeschützt).',
+      description:
+        'Archivierte Vorlage der vergangenen Saison (409 SPACE_ARCHIVED bei Schreibzugriff).',
       category: 'gameday',
       domain: 'core',
       templateJson: structuredClone(STARTER_ASSETS['gameday-sheet'].template),
@@ -286,6 +325,47 @@ export function erstelleVorschauBackendStore() {
       updatedBy: 'user-coach-1',
       createdAt: '2025-09-14T11:30:00.000Z',
       updatedAt: '2025-09-14T11:30:00.000Z',
+    },
+    {
+      id: 'tpl-demo-locked-roster',
+      scopeType: 'space',
+      ownerUserUuid: null,
+      spaceId: 'spc-locked',
+      published: true,
+      targetModules: ['roster'],
+      name: 'Trainingslager Kaderliste (Offline-Lock)',
+      description:
+        'Gesperrter Space während Offline-Check-out (423 SPACE_LOCKED bei Schreibzugriff).',
+      category: 'roster',
+      domain: 'core',
+      templateJson: structuredClone(STARTER_ASSETS['roster-default'].template),
+      sampleData: structuredClone(STARTER_ASSETS['roster-default'].sampleData),
+      basePdfStorageKey: null,
+      catalogSourceId: 'official',
+      catalogTemplateId: 'roster-default',
+      catalogVersion: '1.0.0',
+      catalogLatestVersion: '1.0.0',
+      updateVerfuegbar: false,
+      createdBy: 'user-coach-1',
+      updatedBy: 'user-coach-1',
+      createdAt: jetzt,
+      updatedAt: jetzt,
+    },
+  ];
+
+  // Vorbefüllte Principal-Freigabe: persönliche Playbook-Vorlage mit Offense-Unit geteilt
+  const grants: ResourceGrantRecord[] = [
+    {
+      id: 'grt-demo-1',
+      pluginId: 'pdfme',
+      resourceType: 'template',
+      resourceId: 'tpl-demo-user-personal',
+      ownerPrincipal: 'user:user-coach-1',
+      granteePrincipal: 'space:spc-offense',
+      permission: 'read',
+      grantedBy: 'user-coach-1',
+      expiresAt: null,
+      createdAt: jetzt,
     },
   ];
 
@@ -316,17 +396,82 @@ export function erstelleVorschauBackendStore() {
     return liste;
   };
 
+  const holeAktivePrincipals = (kontext: VorschauKontextKonfig): PrincipalRef[] => {
+    const liste: PrincipalRef[] = [`user:${kontext.user.uuid}`];
+    if (kontext.scope === 'space' && kontext.space) {
+      liste.push(`space:${kontext.space.id}`);
+      if (kontext.effectiveRole) {
+        liste.push(`space-role:${kontext.space.id}:${kontext.effectiveRole}`);
+      }
+    }
+    return liste;
+  };
+
+  const holeGeteilteResourceMap = (
+    kontext: VorschauKontextKonfig
+  ): Map<string, GrantPermission> => {
+    const principals = new Set<string>(holeAktivePrincipals(kontext));
+    const now = Date.now();
+    const map = new Map<string, GrantPermission>();
+    for (const g of grants) {
+      if (!principals.has(g.granteePrincipal)) continue;
+      if (g.expiresAt && new Date(g.expiresAt).getTime() <= now) continue;
+      map.set(g.resourceId, g.permission);
+    }
+    return map;
+  };
+
+  const holeSichtbareExportSpaceIds = (kontext: VorschauKontextKonfig): Set<string> => {
+    const ids = new Set<string>();
+    if (kontext.scope === 'space' && kontext.space) {
+      ids.add(kontext.space.id);
+      for (const bc of kontext.spaceBreadcrumbs) {
+        ids.add(bc.id);
+      }
+    } else if (kontext.scope === 'user') {
+      for (const ms of kontext.memberSpaces) {
+        ids.add(ms.spaceId);
+      }
+    }
+    return ids;
+  };
+
   let idZaehler = 1;
 
   return {
-    erstelleApiFetch(kontext: {
-      scope: 'user' | 'team' | 'club' | 'system';
-      club: ClubKontext | null;
-      team: TeamKontext | null;
-      user: BenutzerKonto;
-      clubRolle?: ClubRolle | null;
-      effektiveTeamRolle?: TeamRolle | null;
-    }): ApiFetchFn {
+    sucheTemplates(suchbegriff: string, kontext: VorschauKontextKonfig): PluginSearchResultItem[] {
+      const q = suchbegriff.trim().toLowerCase();
+      if (q.length < 2) return [];
+      const spaceIds = new Set(kontext.memberSpaces.map((m) => m.spaceId));
+      if (kontext.space) spaceIds.add(kontext.space.id);
+      const grantedMap = holeGeteilteResourceMap(kontext);
+
+      return templates
+        .filter((t) => {
+          const sichtbar =
+            (t.scopeType === 'user' && t.ownerUserUuid === kontext.user.uuid) ||
+            (t.scopeType === 'space' && Boolean(t.spaceId && spaceIds.has(t.spaceId) && t.published)) ||
+            grantedMap.has(t.id);
+          if (!sichtbar) return false;
+          return (
+            t.name.toLowerCase().includes(q) ||
+            t.description.toLowerCase().includes(q) ||
+            t.category.toLowerCase().includes(q)
+          );
+        })
+        .slice(0, 10)
+        .map((t) => ({
+          id: t.id,
+          uri: `sideline://pdfme/template/${t.id}`,
+          entityType: 'template',
+          title: t.name,
+          subtitle: t.description || `Kategorie: ${t.category}`,
+          spaceId: t.spaceId,
+          badge: t.scopeType === 'user' ? 'Persönlich' : 'Space',
+        }));
+    },
+
+    erstelleApiFetch(kontext: VorschauKontextKonfig): ApiFetchFn {
       return async (subPfad: string, init: RequestInit = {}): Promise<Response> => {
         const method = (init.method ?? 'GET').toUpperCase();
         const [rawPfad, queryStr] = subPfad.split('?');
@@ -355,7 +500,10 @@ export function erstelleVorschauBackendStore() {
               }
               const url = pruefeHttpsUrlBrowser(String(body.url ?? ''));
               if (quellen.some((q) => q.url === url)) {
-                return jsonResponse({ fehler: 'Diese Katalog-URL existiert bereits.', code: 'DUPLICATE_SOURCE' }, 409);
+                return jsonResponse(
+                  { fehler: 'Diese Katalog-URL existiert bereits.', code: 'DUPLICATE_SOURCE' },
+                  409
+                );
               }
               const ttl = Math.min(1440, Math.max(5, Number(body.cacheTtlMinutes) || 30));
               const neu: QuelleEintrag = {
@@ -466,22 +614,22 @@ export function erstelleVorschauBackendStore() {
         }
 
         // -------------------------------------------------------------------
-        // 2. Cross-Plugin Export-API (ebenenübergreifend: user + club + team)
+        // 2. Cross-Plugin Export-API v3 (user + Space-Hierarchie + Grants)
         // -------------------------------------------------------------------
+        const exportSpaceIds = holeSichtbareExportSpaceIds(kontext);
+        const grantedMap = holeGeteilteResourceMap(kontext);
+
         const istExportSichtbar = (t: TeamTemplateDto): boolean => {
-          if (t.scopeType === 'user') {
-            return t.ownerUserUuid === kontext.user.uuid;
+          if (t.scopeType === 'user' && t.ownerUserUuid === kontext.user.uuid) {
+            return true;
           }
-          if (t.scopeType === 'club') {
-            return Boolean(kontext.club && t.clubId === kontext.club.id && t.published);
+          if (t.scopeType === 'space' && t.spaceId && exportSpaceIds.has(t.spaceId) && t.published) {
+            return true;
           }
-          return Boolean(
-            kontext.club &&
-              kontext.team &&
-              t.clubId === kontext.club.id &&
-              t.teamId === kontext.team.id &&
-              t.published
-          );
+          if (grantedMap.has(t.id) && (t.scopeType === 'user' || t.published)) {
+            return true;
+          }
+          return false;
         };
 
         if (pfad === '/export/templates' || pfad.startsWith('/export/')) {
@@ -499,6 +647,11 @@ export function erstelleVorschauBackendStore() {
               .map((t) => ({
                 id: t.id,
                 scopeType: t.scopeType,
+                spaceId: t.spaceId,
+                sharedViaGrant:
+                  grantedMap.has(t.id) &&
+                  !(t.scopeType === 'user' && t.ownerUserUuid === kontext.user.uuid) &&
+                  !(t.scopeType === 'space' && t.spaceId && exportSpaceIds.has(t.spaceId)),
                 name: t.name,
                 description: t.description,
                 category: t.category,
@@ -513,9 +666,10 @@ export function erstelleVorschauBackendStore() {
               module: rawModul || null,
               includedScopes: [
                 'user',
-                ...(kontext.club ? ['club'] : []),
-                ...(kontext.club && kontext.team ? ['team'] : []),
+                ...(exportSpaceIds.size > 0 ? ['space'] : []),
+                ...(grantedMap.size > 0 ? ['grants'] : []),
               ],
+              includedSpaceIds: Array.from(exportSpaceIds),
               templates: treffer,
             });
           }
@@ -546,6 +700,11 @@ export function erstelleVorschauBackendStore() {
                 template: tpl.templateJson,
                 inputs,
                 plugins: PDFME_SCHEMA_PLUGINS,
+                options: bauePdfGeneratorOptionen({
+                  title: tpl.name,
+                  author: kontext.user.vollerName || kontext.user.benutzername,
+                  subject: tpl.description || undefined,
+                }),
               });
               const fileName = baueSicherenPdfDateinamen(
                 typeof body.fileName === 'string' && body.fileName.trim()
@@ -556,6 +715,7 @@ export function erstelleVorschauBackendStore() {
                 templateId: tpl.id,
                 templateName: tpl.name,
                 scopeType: tpl.scopeType,
+                spaceId: tpl.spaceId,
                 fileName,
                 mimeType: 'application/pdf',
                 byteLength: pdfBytes.byteLength,
@@ -622,6 +782,7 @@ export function erstelleVorschauBackendStore() {
                 templateId: tpl.id,
                 templateName: tpl.name,
                 scopeType: tpl.scopeType,
+                spaceId: tpl.spaceId,
                 sourceModule,
                 fileName: eintrag.fileName,
                 expiresAt,
@@ -663,68 +824,61 @@ export function erstelleVorschauBackendStore() {
         }
 
         // -------------------------------------------------------------------
-        // 3. Standard-CRUD: User-Scope, Club-Scope oder Team-Scope
+        // 3. Standard-CRUD: User-Scope oder Unified Space-Scope
         // -------------------------------------------------------------------
         const istUserScope = kontext.scope === 'user';
-        const expliziteTeamId = istUserScope
-          ? ''
-          : query.get('teamId')?.trim() || kontext.team?.id || '';
-        const istEchterClubScope = kontext.scope === 'club' && !expliziteTeamId;
-        const aktiverScopeTyp: TemplateScopeTypDto = istUserScope
-          ? 'user'
-          : istEchterClubScope
-            ? 'club'
-            : 'team';
-
-        const teamRolle = kontext.effektiveTeamRolle ?? 'TEAM_ADMIN';
-        const clubRolle = kontext.clubRolle ?? 'CLUB_MEMBER';
+        const aktiverScopeTyp: TemplateScopeTypDto = istUserScope ? 'user' : 'space';
+        const aktiveSpaceId = istUserScope ? null : kontext.space?.id ?? null;
+        const spaceStatus = kontext.space?.status ?? 'ACTIVE';
         const darfVerwalten = istUserScope
           ? true
-          : istEchterClubScope
-            ? clubRolle === 'CLUB_ADMIN' || Boolean(kontext.user.istSysadmin)
-            : teamRolle === 'TEAM_ADMIN' ||
-              clubRolle === 'CLUB_ADMIN' ||
-              Boolean(kontext.user.istSysadmin);
+          : kontext.effectiveRole === 'SPACE_ADMIN' || Boolean(kontext.user.istSysadmin);
         const nurFreigegebene = !istUserScope && !darfVerwalten;
         const isReadOnly = istUserScope
           ? false
-          : istEchterClubScope
-            ? !darfVerwalten
-            : kontext.team?.status === 'ARCHIVED' || !darfVerwalten;
+          : spaceStatus === 'ARCHIVED' || spaceStatus === 'LOCKED' || !darfVerwalten;
 
-        const passtZumScope = (t: TeamTemplateDto) => {
+        const passtZumScope = (t: TeamTemplateDto): boolean => {
           if (aktiverScopeTyp === 'user') {
             return t.scopeType === 'user' && t.ownerUserUuid === kontext.user.uuid;
           }
-          if (aktiverScopeTyp === 'club') {
-            if (t.scopeType !== 'club' || t.clubId !== kontext.club?.id) return false;
-            return nurFreigegebene ? t.published : true;
-          }
-          if (
-            t.scopeType !== 'team' ||
-            t.clubId !== kontext.club?.id ||
-            t.teamId !== expliziteTeamId
-          ) {
+          if (t.scopeType !== 'space' || t.spaceId !== aktiveSpaceId) {
             return false;
           }
           return nurFreigegebene ? t.published : true;
         };
 
-        const sperrePruefen = () => {
+        const istViaGrantLesbar = (t: TeamTemplateDto): boolean =>
+          grantedMap.has(t.id) && (t.scopeType === 'user' || t.published);
+
+        const sperrePruefen = (): Response | null => {
+          if (!istUserScope && spaceStatus === 'LOCKED') {
+            return jsonResponse(
+              {
+                fehler: 'Space ist durch einen Offline-Node gesperrt.',
+                code: 'SPACE_LOCKED',
+                lockOwnerNode: kontext.space?.lockOwnerNode ?? 'offline-node',
+                lockExpiresAt: kontext.space?.lockExpiresAt ?? null,
+              },
+              423
+            );
+          }
+          if (!istUserScope && spaceStatus === 'ARCHIVED') {
+            return jsonResponse(
+              {
+                fehler: 'Archivierter Space: Änderungen an PDF-Templates sind gesperrt.',
+                code: 'SPACE_ARCHIVED',
+              },
+              409
+            );
+          }
           if (!darfVerwalten) {
             return jsonResponse(
               {
-                fehler: istEchterClubScope
-                  ? 'Nur Vereinsadministratoren dürfen Vereins-PDF-Templates bearbeiten.'
-                  : 'Nur Team- oder Vereinsadministratoren dürfen Team-PDF-Templates bearbeiten.',
+                fehler: 'Nur Space-Administratoren dürfen Space-PDF-Templates bearbeiten.',
+                code: 'FORBIDDEN',
               },
               403
-            );
-          }
-          if (aktiverScopeTyp === 'team' && kontext.team?.status === 'ARCHIVED') {
-            return jsonResponse(
-              { fehler: 'Archiviertes Team: Änderungen an PDF-Templates sind gesperrt.' },
-              409
             );
           }
           return null;
@@ -740,6 +894,20 @@ export function erstelleVorschauBackendStore() {
           });
         }
 
+        if (method === 'GET' && pfad === '/templates/shared') {
+          const geteilte = templates
+            .filter((t) => !passtZumScope(t) && istViaGrantLesbar(t))
+            .map((t) => ({
+              ...structuredClone(t),
+              sharedViaGrant: true,
+              grantPermission: grantedMap.get(t.id) ?? 'read',
+            }));
+          return jsonResponse({
+            templates: geteilte,
+            scopeType: aktiverScopeTyp,
+          });
+        }
+
         if (method === 'GET' && (pfad === '/' || pfad === '/templates')) {
           const gefiltert = templates.filter(passtZumScope).map((t) => structuredClone(t));
           return jsonResponse({
@@ -747,13 +915,92 @@ export function erstelleVorschauBackendStore() {
             isReadOnly,
             canDesign: darfVerwalten && !isReadOnly,
             scopeType: aktiverScopeTyp,
+            spaceStatus: istUserScope ? null : spaceStatus,
+            lockInfo:
+              !istUserScope && spaceStatus === 'LOCKED'
+                ? {
+                    ownerNode: kontext.space?.lockOwnerNode ?? 'offline-node',
+                    expiresAt: kontext.space?.lockExpiresAt ?? null,
+                  }
+                : null,
           });
+        }
+
+        // Principal-Grants pro Template (GET / POST / DELETE /templates/:id/grants)
+        const grantsMatch = pfad.match(/^\/templates\/([^/]+)\/grants$/);
+        if (grantsMatch) {
+          const id = decodeURIComponent(grantsMatch[1]);
+          const tpl = templates.find((t) => t.id === id && passtZumScope(t));
+          if (!tpl) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
+
+          if (method === 'GET') {
+            if (!darfVerwalten) {
+              return jsonResponse({ fehler: 'Keine Berechtigung zum Einsehen von Freigaben.' }, 403);
+            }
+            const treffer = grants
+              .filter((g) => g.resourceId === tpl.id)
+              .map((g) => ({ ...g }));
+            return jsonResponse({ grants: treffer });
+          }
+
+          if (method === 'POST') {
+            const sperre = sperrePruefen();
+            if (sperre) return sperre;
+            const grantee = typeof body.grantee === 'string' ? body.grantee.trim() : '';
+            if (!PRINCIPAL_REGEX.test(grantee)) {
+              return jsonResponse(
+                {
+                  fehler:
+                    'Ungültiger Principal. Erwartet wird user:<id>, space:<id> oder space-role:<spaceId>:<ROLLE>.',
+                  code: 'INVALID_PRINCIPAL',
+                },
+                400
+              );
+            }
+            const permission: GrantPermission =
+              body.permission === 'comment' || body.permission === 'write'
+                ? body.permission
+                : 'read';
+            const ownerPrincipal: PrincipalRef =
+              tpl.scopeType === 'user'
+                ? `user:${kontext.user.uuid}`
+                : `space:${tpl.spaceId ?? 'unknown'}`;
+            const neu: ResourceGrantRecord = {
+              id: `grt-preview-${idZaehler++}`,
+              pluginId: 'pdfme',
+              resourceType: 'template',
+              resourceId: tpl.id,
+              ownerPrincipal,
+              granteePrincipal: grantee as PrincipalRef,
+              permission,
+              grantedBy: kontext.user.uuid,
+              expiresAt:
+                typeof body.expiresAt === 'string' && body.expiresAt ? body.expiresAt : null,
+              createdAt: new Date().toISOString(),
+            };
+            grants.push(neu);
+            return jsonResponse({ grant: neu }, 201);
+          }
+
+          if (method === 'DELETE') {
+            const sperre = sperrePruefen();
+            if (sperre) return sperre;
+            const grantee = typeof body.grantee === 'string' ? body.grantee.trim() : '';
+            const gIdx = grants.findIndex(
+              (g) => g.resourceId === tpl.id && g.granteePrincipal === grantee
+            );
+            if (gIdx === -1) return jsonResponse({ revoked: false });
+            grants.splice(gIdx, 1);
+            return jsonResponse({ revoked: true });
+          }
         }
 
         const renderMatch = pfad.match(/^\/templates\/([^/]+)\/render$/);
         if (method === 'POST' && renderMatch) {
           const id = decodeURIComponent(renderMatch[1]);
-          const tpl = templates.find((t) => t.id === id && passtZumScope(t));
+          const tpl = templates.find(
+            (t) => t.id === id && (passtZumScope(t) || istViaGrantLesbar(t))
+          );
           if (!tpl) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
 
           try {
@@ -778,6 +1025,11 @@ export function erstelleVorschauBackendStore() {
               template: tpl.templateJson,
               inputs,
               plugins: PDFME_SCHEMA_PLUGINS,
+              options: bauePdfGeneratorOptionen({
+                title: tpl.name,
+                author: kontext.user.vollerName || kontext.user.benutzername,
+                subject: tpl.description || undefined,
+              }),
             });
             const fileName = baueSicherenPdfDateinamen(
               typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName : tpl.name
@@ -785,6 +1037,8 @@ export function erstelleVorschauBackendStore() {
             return jsonResponse({
               templateId: tpl.id,
               templateName: tpl.name,
+              scopeType: tpl.scopeType,
+              spaceId: tpl.spaceId,
               fileName,
               mimeType: 'application/pdf',
               byteLength: pdfBytes.byteLength,
@@ -816,8 +1070,7 @@ export function erstelleVorschauBackendStore() {
               id: `tpl-preview-${idZaehler++}`,
               scopeType: aktiverScopeTyp,
               ownerUserUuid: aktiverScopeTyp === 'user' ? kontext.user.uuid : null,
-              clubId: aktiverScopeTyp === 'user' ? null : kontext.club?.id ?? null,
-              teamId: aktiverScopeTyp === 'team' ? expliziteTeamId : null,
+              spaceId: aktiverScopeTyp === 'space' ? aktiveSpaceId : null,
               published:
                 aktiverScopeTyp === 'user'
                   ? body.published !== undefined
@@ -872,8 +1125,7 @@ export function erstelleVorschauBackendStore() {
             id: `tpl-preview-${idZaehler++}`,
             scopeType: aktiverScopeTyp,
             ownerUserUuid: aktiverScopeTyp === 'user' ? kontext.user.uuid : null,
-            clubId: aktiverScopeTyp === 'user' ? null : kontext.club?.id ?? null,
-            teamId: aktiverScopeTyp === 'team' ? expliziteTeamId : null,
+            spaceId: aktiverScopeTyp === 'space' ? aktiveSpaceId : null,
             published: aktiverScopeTyp === 'user' ? true : Boolean(body.published),
             targetModules:
               body.targetModules !== undefined
@@ -907,11 +1159,26 @@ export function erstelleVorschauBackendStore() {
         if (tplMatch) {
           const id = decodeURIComponent(tplMatch[1]);
           const idx = templates.findIndex((t) => t.id === id && passtZumScope(t));
-          if (idx === -1) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
 
           if (method === 'GET') {
-            return jsonResponse({ template: structuredClone(templates[idx]), isReadOnly });
+            if (idx !== -1) {
+              return jsonResponse({ template: structuredClone(templates[idx]), isReadOnly });
+            }
+            const geteilt = templates.find((t) => t.id === id && istViaGrantLesbar(t));
+            if (geteilt) {
+              return jsonResponse({
+                template: {
+                  ...structuredClone(geteilt),
+                  sharedViaGrant: true,
+                  grantPermission: grantedMap.get(geteilt.id) ?? 'read',
+                },
+                isReadOnly: true,
+              });
+            }
+            return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
           }
+
+          if (idx === -1) return jsonResponse({ fehler: 'Template nicht gefunden.' }, 404);
 
           if (method === 'PATCH' || method === 'PUT') {
             const sperre = sperrePruefen();

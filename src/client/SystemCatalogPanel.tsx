@@ -237,8 +237,8 @@ export function SystemCatalogPanel({ apiFetch, locale }: PluginSettingsPanelProp
             PDF-Template-Katalog
           </h1>
           <p className="text-sm text-sl-muted">
-            Systemweite HTTPS-Katalog-Quellen verwalten und Grundstamm-Vorlagen für alle Teams
-            synchronisieren.
+            Systemweite HTTPS-Katalog-Quellen verwalten und Grundstamm-Vorlagen für alle Spaces und
+            persönlichen Bereiche synchronisieren.
           </p>
         </div>
 
@@ -634,7 +634,7 @@ export function SystemCatalogPanel({ apiFetch, locale }: PluginSettingsPanelProp
               Verfügbare Katalog-Vorlagen ({gefilterteTemplates.length})
             </h2>
             <p className="text-xs text-sl-muted">
-              Diese Vorlagen stehen Team-Admins per Copy-on-Import zur Verfügung.
+              Diese Vorlagen stehen Space-Admins und persönlichen Bereichen per Copy-on-Import zur Verfügung.
             </p>
           </div>
           <div className="relative w-full sm:w-64">

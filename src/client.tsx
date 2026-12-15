@@ -7,8 +7,8 @@ import {
 } from '@sidelineos/plugin-sdk';
 import manifest from '../plugin.json';
 import { PdfmeAppView } from './client/PdfmeAppView.tsx';
+import { SpaceTemplatesPanel } from './client/SpaceTemplatesPanel.tsx';
 import { SystemCatalogPanel } from './client/SystemCatalogPanel.tsx';
-import { TeamTemplatesPanel } from './client/TeamTemplatesPanel.tsx';
 
 class PluginFehlerGrenze extends Component<
   { children: ReactNode },
@@ -56,7 +56,7 @@ function PdfmeSettingsPanel(props: PluginSettingsPanelProps) {
       {props.panelId === 'pdfme-catalog' || props.target === 'system' ? (
         <SystemCatalogPanel {...props} />
       ) : (
-        <TeamTemplatesPanel {...props} />
+        <SpaceTemplatesPanel {...props} scopeMode="space" />
       )}
     </PluginFehlerGrenze>
   );

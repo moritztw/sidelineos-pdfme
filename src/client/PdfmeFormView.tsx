@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   PDFME_SCHEMA_PLUGINS,
+  bauePdfmeUiTheme,
   baueSicherenPdfDateinamen,
   erstelleVorschauInputs,
 } from '../shared/pdfmePlugins.ts';
@@ -29,6 +30,8 @@ export interface PdfmeFormViewProps {
   sourceModuleLabel?: string | null;
   locale: 'de' | 'en';
   kontextLabel?: string;
+  accentColor?: string;
+  authorName?: string;
 }
 
 /**
@@ -46,6 +49,8 @@ export function PdfmeFormView({
   sourceModuleLabel,
   locale,
   kontextLabel,
+  accentColor,
+  authorName,
 }: PdfmeFormViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -85,6 +90,7 @@ export function PdfmeFormView({
         ? initialInputs
         : erstelleVorschauInputs(templateJson, sampleData);
     const uiLang = locale === 'de' ? 'de' : 'en';
+    const uiTheme = bauePdfmeUiTheme(accentColor);
 
     try {
       const form = new Form({
@@ -92,7 +98,10 @@ export function PdfmeFormView({
         template: structuredClone(templateJson),
         inputs: structuredClone(startInputs),
         plugins: PDFME_SCHEMA_PLUGINS,
-        options: { lang: uiLang },
+        options: {
+          lang: uiLang,
+          ...(uiTheme ? { theme: uiTheme } : {}),
+        },
       });
       formRef.current = form;
     } catch (err) {
@@ -114,7 +123,7 @@ export function PdfmeFormView({
       }
       container.innerHTML = '';
     };
-  }, [templateId, templateJson, sampleData, initialInputs, sourceModuleLabel, locale]);
+  }, [templateId, templateJson, sampleData, initialInputs, sourceModuleLabel, locale, accentColor]);
 
   useEffect(() => {
     return () => {
@@ -203,6 +212,8 @@ export function PdfmeFormView({
       const { url: blobUrl } = await renderePdfClient({
         template: templateJson,
         inputs,
+        title: dateiname.trim() || templateName,
+        author: authorName,
       });
 
       if (modus === 'download') {
@@ -233,7 +244,6 @@ export function PdfmeFormView({
           : 'sideline-pdfme-root flex flex-col gap-3'
       }
     >
-      {/* Kompakte Export-Steuerleiste */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sl-border bg-sl-surface px-4 py-3">
         <div className="flex flex-wrap items-center gap-3 min-w-0">
           <div className="min-w-0">
@@ -329,7 +339,6 @@ export function PdfmeFormView({
         </div>
       )}
 
-      {/* @pdfme/ui Form-Stage */}
       <div
         className={`sideline-pdfme-stage relative overflow-hidden rounded-xl border border-sl-border bg-sl-surface ${
           istVollbild ? 'flex-1 min-h-0' : 'h-[72vh] min-h-[540px]'
@@ -338,7 +347,6 @@ export function PdfmeFormView({
         <div ref={hostRef} className="h-full w-full" />
       </div>
 
-      {/* Layout-freies PDF-Vorschau-Overlay */}
       {pdfVorschauUrl && (
         <div
           className="fixed inset-0 z-[60] flex flex-col bg-black/80 p-3 sm:p-5"

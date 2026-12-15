@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type ChangeEvent, useCallback, useEffect, useRef, useState } from 'react';
 import type { Template } from '@pdfme/common';
 import { Designer, Viewer } from '@pdfme/ui';
 import {
@@ -8,6 +8,8 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileCode2,
+  FileUp,
   Maximize2,
   Minimize2,
   RotateCcw,
@@ -17,13 +19,28 @@ import {
 } from 'lucide-react';
 import {
   PDFME_SCHEMA_PLUGINS,
+  SEITENFORMAT_VORLAGEN,
+  bauePdfmeUiTheme,
   baueSicherenPdfDateinamen,
+  ermittleSeitenformatInfo,
   erstelleVorschauInputs,
   normalisiereInputDatensatz,
+  wendeSeitenformatAn,
+  type SeitenformatVorlage,
 } from '../shared/pdfmePlugins.ts';
+import {
+  exportiereTemplateAlsJson,
+  konvertierePdfZuTemplate,
+  parseTemplateJsonImport,
+} from '../shared/pdfImport.ts';
 import { kloneTemplate } from '../shared/spikeTemplate.ts';
 import type { RenderErgebnisDto } from './pdfmeApi.ts';
-import { base64ZuPdfBlobUrl, ladePdfUrlHerunter, renderePdfClient } from './pdfExport.ts';
+import {
+  base64ZuPdfBlobUrl,
+  ladeJsonTextHerunter,
+  ladePdfUrlHerunter,
+  renderePdfClient,
+} from './pdfExport.ts';
 
 function zaehleFelder(template: Template): number {
   return template.schemas.reduce((sum, seite) => sum + seite.length, 0);
@@ -36,7 +53,9 @@ export interface PdfmeDesignerViewProps {
   sampleData?: Record<string, string>[];
   readOnly: boolean;
   locale: 'de' | 'en';
-  teamName: string;
+  kontextName: string;
+  accentColor?: string;
+  authorName?: string;
   saving?: boolean;
   onSave?: (template: Template, sampleData: Record<string, string>[]) => Promise<void> | void;
   onServerRender?: (inputs: Record<string, string>[]) => Promise<RenderErgebnisDto>;
@@ -50,7 +69,9 @@ export function PdfmeDesignerView({
   sampleData,
   readOnly,
   locale,
-  teamName,
+  kontextName,
+  accentColor,
+  authorName,
   saving = false,
   onSave,
   onServerRender,
@@ -60,6 +81,8 @@ export function PdfmeDesignerView({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const designerRef = useRef<Designer | null>(null);
   const viewerRef = useRef<Viewer | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
 
   const basisTemplateRef = useRef<Template>(kloneTemplate(initialTemplate));
   const aktuellesTemplateRef = useRef<Template>(kloneTemplate(initialTemplate));
@@ -75,16 +98,22 @@ export function PdfmeDesignerView({
   const [fehler, setFehler] = useState<string | null>(null);
   const [statusMeldung, setStatusMeldung] = useState<string | null>(null);
   const [feldAnzahl, setFeldAnzahl] = useState<number>(() => zaehleFelder(initialTemplate));
+  const [formatInfo, setFormatInfo] = useState(() => ermittleSeitenformatInfo(initialTemplate));
   const [ungespeichert, setUngespeichert] = useState(false);
   const [speichertLokal, setSpeichertLokal] = useState(false);
   const [erzeugtPdf, setErzeugtPdf] = useState(false);
   const [serverRendert, setServerRendert] = useState(false);
+  const [importiertDatei, setImportiertDatei] = useState(false);
   const [vorschauUrl, setVorschauUrl] = useState<string | null>(null);
   const [vorschauTitel, setVorschauTitel] = useState<string>('');
   const [designerVollbild, setDesignerVollbild] = useState(false);
   const [vorschauVollbild, setVorschauVollbild] = useState(false);
 
-  // Einklappbarer JSON-Testdaten-Editor (Phase 4)
+  // Import-Panel (PDF-Hintergrund + AcroForm + JSON-Import/Export)
+  const [importOffen, setImportOffen] = useState(false);
+  const [acroFormUebernehmen, setAcroFormUebernehmen] = useState(true);
+
+  // Einklappbarer JSON-Testdaten-Editor
   const [testdatenOffen, setTestdatenOffen] = useState(false);
   const [testdatenText, setTestdatenText] = useState(() =>
     JSON.stringify(erstelleVorschauInputs(initialTemplate, sampleData), null, 2)
@@ -104,7 +133,6 @@ export function PdfmeDesignerView({
     };
   }, [vorschauUrl]);
 
-  // Escape-Taste beendet aktives Vollbild-Overlay (zuerst Vorschau, dann Designer)
   useEffect(() => {
     if (!designerVollbild && !vorschauVollbild) return;
 
@@ -138,7 +166,7 @@ export function PdfmeDesignerView({
         await document.exitFullscreen();
       }
     } catch {
-      // Fallback: CSS-Vollbild-Overlay (fixed inset-0) deckt das SidelineOS-Layout ab
+      // Fallback: CSS-Vollbild-Overlay deckt das Layout ab
     }
   }, [designerVollbild]);
 
@@ -181,6 +209,7 @@ export function PdfmeDesignerView({
         await onSaveRef.current?.(geklont, aktuelleDaten);
         basisTemplateRef.current = geklont;
         aktuellesTemplateRef.current = geklont;
+        setFormatInfo(ermittleSeitenformatInfo(geklont));
         setzeDirty(false);
         setStatusMeldung(`Gespeichert (${zaehleFelder(geklont)} Felder).`);
       } catch (err) {
@@ -193,7 +222,7 @@ export function PdfmeDesignerView({
     [parseTestdaten, readOnly, setzeDirty, testdatenOffen]
   );
 
-  // @pdfme/ui Designer oder Read-Only Viewer bei Template-Wechsel, Modus oder Sprache neu mounten
+  // @pdfme/ui Designer oder Read-Only Viewer bei Template-Wechsel, Modus, Sprache oder Akzentfarbe neu mounten
   useEffect(() => {
     const domContainer = containerRef.current;
     if (!domContainer) return;
@@ -205,12 +234,14 @@ export function PdfmeDesignerView({
     aktiveSampleDataRef.current = startDaten;
 
     setFeldAnzahl(zaehleFelder(startTemplate));
+    setFormatInfo(ermittleSeitenformatInfo(startTemplate));
     setTestdatenText(JSON.stringify(startDaten, null, 2));
     setTestdatenFehler(null);
     setFehler(null);
     setStatusMeldung(null);
     setzeDirty(false);
 
+    const uiTheme = bauePdfmeUiTheme(accentColor);
     let abgebrochen = false;
 
     try {
@@ -220,7 +251,10 @@ export function PdfmeDesignerView({
           template: kloneTemplate(startTemplate),
           inputs: startDaten,
           plugins: PDFME_SCHEMA_PLUGINS,
-          options: { lang: locale },
+          options: {
+            lang: locale,
+            ...(uiTheme ? { theme: uiTheme } : {}),
+          },
         });
         if (abgebrochen) {
           viewer.destroy();
@@ -235,6 +269,7 @@ export function PdfmeDesignerView({
           options: {
             lang: locale,
             maxZoom: 200,
+            ...(uiTheme ? { theme: uiTheme } : {}),
           },
         });
         if (abgebrochen) {
@@ -244,6 +279,7 @@ export function PdfmeDesignerView({
         designer.onChangeTemplate((neu) => {
           aktuellesTemplateRef.current = kloneTemplate(neu);
           setFeldAnzahl(zaehleFelder(neu));
+          setFormatInfo(ermittleSeitenformatInfo(neu));
           setzeDirty(true);
         });
         designer.onSaveTemplate((gespeichert) => {
@@ -265,7 +301,94 @@ export function PdfmeDesignerView({
     };
     // initialTemplate/sampleData bewusst nur bei templateId-Wechsel neu übernehmen
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [templateId, readOnly, locale, setzeDirty]);
+  }, [templateId, readOnly, locale, accentColor, setzeDirty]);
+
+  const wendeTemplateImDesignerAn = useCallback(
+    (neuesTemplate: Template, hinweisText: string) => {
+      const geklont = kloneTemplate(neuesTemplate);
+      aktuellesTemplateRef.current = geklont;
+      designerRef.current?.updateTemplate(geklont);
+      setFeldAnzahl(zaehleFelder(geklont));
+      setFormatInfo(ermittleSeitenformatInfo(geklont));
+      const vorschau = erstelleVorschauInputs(geklont);
+      aktiveSampleDataRef.current = vorschau;
+      setTestdatenText(JSON.stringify(vorschau, null, 2));
+      setzeDirty(true);
+      setStatusMeldung(hinweisText);
+      setFehler(null);
+    },
+    [setzeDirty]
+  );
+
+  const handleSeitenformatWechsel = (presetId: SeitenformatVorlage['id']) => {
+    if (readOnly || !designerRef.current) return;
+    const aktuell = designerRef.current.getTemplate();
+    const angepasst = wendeSeitenformatAn(aktuell, presetId);
+    const ziel = SEITENFORMAT_VORLAGEN.find((v) => v.id === presetId);
+    wendeTemplateImDesignerAn(
+      angepasst,
+      `Seitenformat auf „${ziel?.label ?? presetId}“ umgestellt — zum Übernehmen speichern.`
+    );
+  };
+
+  const handlePdfDateiImport = async (event: ChangeEvent<HTMLInputElement>) => {
+    const datei = event.target.files?.[0];
+    event.target.value = '';
+    if (!datei || readOnly || !designerRef.current) return;
+
+    setImportiertDatei(true);
+    setFehler(null);
+    try {
+      const bytes = new Uint8Array(await datei.arrayBuffer());
+      const ergebnis = await konvertierePdfZuTemplate(bytes, {
+        acroFormUebernehmen,
+      });
+      const feldText =
+        ergebnis.erkannteFelder > 0
+          ? `, ${ergebnis.erkannteFelder} Formularfeld(er) automatisch übernommen`
+          : '';
+      wendeTemplateImDesignerAn(
+        ergebnis.template,
+        `PDF „${datei.name}“ als Hintergrund importiert (${ergebnis.pageCount} Seite(n)${feldText}).`
+      );
+      setImportOffen(false);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'PDF-Import fehlgeschlagen.');
+    } finally {
+      setImportiertDatei(false);
+    }
+  };
+
+  const handleJsonDateiImport = async (event: ChangeEvent<HTMLInputElement>) => {
+    const datei = event.target.files?.[0];
+    event.target.value = '';
+    if (!datei || readOnly || !designerRef.current) return;
+
+    setImportiertDatei(true);
+    setFehler(null);
+    try {
+      const text = await datei.text();
+      const geladen = parseTemplateJsonImport(text);
+      wendeTemplateImDesignerAn(
+        geladen,
+        `Template-JSON „${datei.name}“ importiert (${zaehleFelder(geladen)} Felder).`
+      );
+      setImportOffen(false);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'JSON-Import fehlgeschlagen.');
+    } finally {
+      setImportiertDatei(false);
+    }
+  };
+
+  const handleJsonExport = () => {
+    const quelle = designerRef.current
+      ? designerRef.current.getTemplate()
+      : aktuellesTemplateRef.current;
+    const json = exportiereTemplateAlsJson(quelle);
+    ladeJsonTextHerunter(json, `${kontextName}-${templateName}`);
+    setStatusMeldung('Template als JSON-Datei exportiert.');
+  };
 
   const handleSpeichernKlick = () => {
     if (readOnly || !designerRef.current) return;
@@ -278,6 +401,7 @@ export function PdfmeDesignerView({
     aktuellesTemplateRef.current = basis;
     designerRef.current.updateTemplate(basis);
     setFeldAnzahl(zaehleFelder(basis));
+    setFormatInfo(ermittleSeitenformatInfo(basis));
     setzeDirty(false);
     setStatusMeldung('Auf den zuletzt gespeicherten Stand zurückgesetzt.');
   };
@@ -306,10 +430,12 @@ export function PdfmeDesignerView({
       const { url, byteLength } = await renderePdfClient({
         template: quelle,
         inputs: aktuelleDaten,
+        title: templateName,
+        author: authorName,
       });
 
       if (modus === 'download') {
-        ladePdfUrlHerunter(url, baueSicherenPdfDateinamen(`${teamName}-${templateName}`));
+        ladePdfUrlHerunter(url, baueSicherenPdfDateinamen(`${kontextName}-${templateName}`));
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         setStatusMeldung(`Client-PDF erzeugt (${(byteLength / 1024).toFixed(1)} KiB).`);
       } else {
@@ -375,6 +501,8 @@ export function PdfmeDesignerView({
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums text-sl-primary">{feldAnzahl} Felder</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-sl-muted">{formatInfo.label}</span>
             {ungespeichert && !readOnly && (
               <>
                 <span aria-hidden="true">·</span>
@@ -385,7 +513,7 @@ export function PdfmeDesignerView({
               <>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono text-sl-muted">
-                  {templateName} ({teamName}) · ESC zum Beenden
+                  {templateName} ({kontextName}) · ESC zum Beenden
                 </span>
               </>
             )}
@@ -394,22 +522,56 @@ export function PdfmeDesignerView({
           <div className="flex flex-wrap items-center gap-2">
             {!readOnly && (
               <>
+                <select
+                  aria-label="Seitenformat wählen"
+                  value={formatInfo.istCustomPdf ? 'custom' : formatInfo.presetId}
+                  onChange={(e) => {
+                    const wert = e.target.value;
+                    if (wert !== 'custom') {
+                      handleSeitenformatWechsel(wert as SeitenformatVorlage['id']);
+                    }
+                  }}
+                  className="rounded-lg border border-sl-border bg-sl-canvas px-2.5 py-1.5 text-xs text-sl-primary"
+                  title="Seitenformat umschalten (entfernt ggf. PDF-Hintergrund)"
+                >
+                  {formatInfo.istCustomPdf && (
+                    <option value="custom">PDF-Hintergrund aktiv</option>
+                  )}
+                  {!formatInfo.istCustomPdf && formatInfo.presetId === 'custom' && (
+                    <option value="custom">{formatInfo.label}</option>
+                  )}
+                  {SEITENFORMAT_VORLAGEN.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setImportOffen((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+                >
+                  <FileUp className="h-3.5 w-3.5" />
+                  Import / JSON
+                </button>
+
                 <button
                   type="button"
                   disabled={!ungespeichert || istSpeichernd}
                   onClick={handleZuruecksetzen}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <RotateCcw className="h-4 w-4" />
+                  <RotateCcw className="h-3.5 w-3.5" />
                   Zurücksetzen
                 </button>
                 <button
                   type="button"
                   disabled={istSpeichernd}
                   onClick={handleSpeichernKlick}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-sm font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <Save className="h-4 w-4" />
+                  <Save className="h-3.5 w-3.5" />
                   {istSpeichernd ? 'Speichert…' : 'Speichern'}
                 </button>
               </>
@@ -418,9 +580,9 @@ export function PdfmeDesignerView({
             <button
               type="button"
               onClick={() => setTestdatenOffen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
             >
-              <Braces className="h-4 w-4" />
+              <Braces className="h-3.5 w-3.5" />
               Testdaten
               {testdatenOffen ? (
                 <ChevronUp className="h-3.5 w-3.5" />
@@ -433,9 +595,9 @@ export function PdfmeDesignerView({
               type="button"
               disabled={erzeugtPdf}
               onClick={() => void handlePdfErzeugen('vorschau')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
             >
-              <Eye className="h-4 w-4" />
+              <Eye className="h-3.5 w-3.5" />
               {erzeugtPdf ? 'Rendert…' : 'PDF-Vorschau'}
             </button>
 
@@ -443,9 +605,9 @@ export function PdfmeDesignerView({
               type="button"
               disabled={erzeugtPdf}
               onClick={() => void handlePdfErzeugen('download')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
             >
-              <Download className="h-4 w-4" />
+              <Download className="h-3.5 w-3.5" />
               PDF laden
             </button>
 
@@ -454,10 +616,10 @@ export function PdfmeDesignerView({
                 type="button"
                 disabled={serverRendert}
                 onClick={() => void handleServerExportTest()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
-                title="Testet den serverseitigen Endpunkt POST /templates/:id/render mit den gespeicherten Layout-Daten"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Testet den serverseitigen Endpunkt POST /templates/:id/render"
               >
-                <Server className="h-4 w-4" />
+                <Server className="h-3.5 w-3.5" />
                 {serverRendert ? 'Server rendert…' : 'Server-Export'}
               </button>
             )}
@@ -465,22 +627,105 @@ export function PdfmeDesignerView({
             <button
               type="button"
               onClick={() => void toggleDesignerVollbild()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
             >
               {designerVollbild ? (
                 <>
-                  <Minimize2 className="h-4 w-4" />
-                  Vollbild beenden
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  Beenden
                 </>
               ) : (
                 <>
-                  <Maximize2 className="h-4 w-4" />
+                  <Maximize2 className="h-3.5 w-3.5" />
                   Vollbild
                 </>
               )}
             </button>
           </div>
         </div>
+
+        {/* Einklappbares Import-/Export-Panel (PDF-Hintergrund, AcroForm, Template-JSON) */}
+        {importOffen && !readOnly && (
+          <div className="rounded-xl border border-sl-border bg-sl-surface p-4 space-y-3 shrink-0">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-sl-heading">
+                  Dokument-Import (PDF-Hintergrund / AcroForm) & Template-JSON
+                </h3>
+                <p className="text-xs text-sl-muted">
+                  Bestehende PDFs (Briefbögen, Verbandsformulare, max. 5 MiB) als exakten
+                  Hintergrund laden oder Template-JSONs sichern und importieren.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportOffen(false)}
+                className="rounded-md p-1 text-sl-muted hover:bg-sl-elevated hover:text-sl-primary"
+                aria-label="Import-Bereich schließen"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-sl-border pt-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  ref={pdfInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  onChange={(e) => void handlePdfDateiImport(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={importiertDatei}
+                  onClick={() => pdfInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3 py-1.5 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <FileUp className="h-3.5 w-3.5" />
+                  {importiertDatei ? 'Importiert…' : 'PDF als Hintergrund laden'}
+                </button>
+
+                <label className="inline-flex items-center gap-2 text-xs text-sl-primary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={acroFormUebernehmen}
+                    onChange={(e) => setAcroFormUebernehmen(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-sl-border accent-sl-accent"
+                  />
+                  PDF-Formularfelder (AcroForm) automatisch erkennen
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={jsonInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={(e) => void handleJsonDateiImport(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={importiertDatei}
+                  onClick={() => jsonInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <FileCode2 className="h-3.5 w-3.5" />
+                  Template-JSON laden
+                </button>
+                <button
+                  type="button"
+                  onClick={handleJsonExport}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Template-JSON sichern
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Einklappbarer JSON-Testdaten-Editor */}
         {testdatenOffen && (

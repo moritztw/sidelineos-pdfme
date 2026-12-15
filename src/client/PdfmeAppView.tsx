@@ -1,17 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { PluginAnsichtProps } from '@sidelineos/plugin-sdk';
-import { ArrowLeft, FileText, PencilRuler, RefreshCw, Search } from 'lucide-react';
+import {
+  Archive,
+  ArrowLeft,
+  FileText,
+  Lock,
+  PencilRuler,
+  RefreshCw,
+  Search,
+  Share2,
+} from 'lucide-react';
 import {
   GUELTIGE_KATALOG_KATEGORIEN,
   type KatalogKategorie,
 } from '../shared/catalogContract.ts';
 import { PdfmeFormView } from './PdfmeFormView.tsx';
-import { TeamTemplatesPanel } from './TeamTemplatesPanel.tsx';
+import { SpaceTemplatesPanel } from './SpaceTemplatesPanel.tsx';
 import {
   KATEGORIE_LABELS,
   SCOPE_LABELS,
   formatiereZeitpunkt,
   ladeExportHandoffApi,
+  ladeGeteilteTemplatesApi,
   ladeTeamTemplatesApi,
   type ExportHandoffDetailDto,
   type TeamTemplateDto,
@@ -35,6 +45,12 @@ function leseHandoffIdAusUrl(activeView?: string): string | null {
   return null;
 }
 
+function leseDeepLinkTemplateId(activeView?: string): string | null {
+  if (!activeView) return null;
+  const match = activeView.match(/^\/?template\/([^/?#]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
 export interface PdfmeAppViewProps extends PluginAnsichtProps {
   /** Optionale Handoff-ID für direkte Übergabe (z. B. lokale Vorschau / eingebetteter Aufruf). */
   initialHandoffId?: string | null;
@@ -42,11 +58,11 @@ export interface PdfmeAppViewProps extends PluginAnsichtProps {
 }
 
 /**
- * Rollen- und Scope-bewusste HauptAnsicht (`surface: "app"`, SidelineOS-Core dev #31):
- * - Persönlicher Bereich (`user:<id>`): Voller Zugriff auf Dokumenten-Erstellung, Designer & Katalog.
- * - Vereins-Bereich (`club:<id>`): CLUB_ADMIN/Sysadmin mit Designer & Freigabe; CLUB_MEMBER nur Ausfüll-Modus.
- * - Team-Bereich (`team:<id>`): TEAM_ADMIN/CLUB_ADMIN/Sysadmin mit Designer & Freigabe; MEMBER/STAFF nur Ausfüll-Modus.
- * - Option C Export-Handoff (`?handoff=hof-...`): Lädt vorausgefüllte Modul-Daten direkt in `PdfmeFormView`.
+ * SDK v3.0 HauptAnsicht (`surface: "app"`, `section: "creation"`, Scopes: `user` & `space`):
+ * - Persönlicher Bereich (`/me`): Voller Designer-, Katalog-, Grant- & Export-Zugriff.
+ * - Space-Bereich (`/spaces/:id`): SPACE_ADMIN/Sysadmin mit Designer & Freigabe (sofern nicht ARCHIVED/LOCKED);
+ *   STAFF/MEMBER/GUEST mit Ausfüll-Modus; zusätzlicher Tab „Geteilt mit diesem Space“ via `ctx.grants`.
+ * - Option C Export-Handoff (`?handoff=hof-...`) & `⌘K` Deep-Link (`/template/:id`).
  */
 export function PdfmeAppView({
   ctx,
@@ -54,25 +70,22 @@ export function PdfmeAppView({
   onHandoffClosed,
 }: PdfmeAppViewProps) {
   const scopeMode: TemplateScopeTypDto =
-    ctx.activeScope?.type === 'user' || (!ctx.club && !ctx.team)
-      ? 'user'
-      : ctx.activeScope?.type === 'club' || (Boolean(ctx.club) && !ctx.team)
-        ? 'club'
-        : 'team';
-
+    ctx.activeScope?.type === 'user' || !ctx.space ? 'user' : 'space';
   const istUserScope = scopeMode === 'user';
-  const istClubScope = scopeMode === 'club';
+
+  const istArchiviert = !istUserScope && ctx.space?.status === 'ARCHIVED';
+  const istGesperrt = !istUserScope && ctx.space?.status === 'LOCKED';
+  const istGast = !istUserScope && ctx.effectiveRole === 'GUEST';
 
   const darfDesignen =
     istUserScope ||
-    (istClubScope
-      ? ctx.clubRolle === 'CLUB_ADMIN' || Boolean(ctx.user?.istSysadmin)
-      : ctx.effektiveTeamRolle === 'TEAM_ADMIN' ||
-        ctx.clubRolle === 'CLUB_ADMIN' ||
-        Boolean(ctx.user?.istSysadmin));
+    ctx.effectiveRole === 'SPACE_ADMIN' ||
+    Boolean(ctx.user?.istSysadmin);
 
   const [modus, setModus] = useState<'ausfuellen' | 'designer'>('ausfuellen');
+  const [listenTab, setListenTab] = useState<'eigene' | 'geteilt'>('eigene');
   const [templates, setTemplates] = useState<TeamTemplateDto[]>([]);
+  const [geteilteTemplates, setGeteilteTemplates] = useState<TeamTemplateDto[]>([]);
   const [laedt, setLaedt] = useState(true);
   const [fehler, setFehler] = useState<string | null>(null);
   const [suchbegriff, setSuchbegriff] = useState('');
@@ -83,7 +96,6 @@ export function PdfmeAppView({
   );
   const [laedtHandoff, setLaedtHandoff] = useState(false);
 
-  // Wenn Rolle keinen Designer erlaubt, strikt im Ausfüll-Modus bleiben
   useEffect(() => {
     if (!darfDesignen && modus !== 'ausfuellen') {
       setModus('ausfuellen');
@@ -91,6 +103,7 @@ export function PdfmeAppView({
   }, [darfDesignen, modus]);
 
   const erkannteHandoffId = initialHandoffId ?? leseHandoffIdAusUrl(ctx.activeView);
+  const deepLinkTemplateId = leseDeepLinkTemplateId(ctx.activeView);
 
   // Option C: Vorgefüllten Export-Auftrag aus anderem SidelineOS-Modul automatisch laden
   useEffect(() => {
@@ -125,34 +138,40 @@ export function PdfmeAppView({
   }, [ctx.apiFetch, erkannteHandoffId]);
 
   const ladeVerfuegbareVorlagen = useCallback(async () => {
-    if (scopeMode === 'team' && !ctx.team) {
+    if (!istUserScope && !ctx.space) {
       setTemplates([]);
-      setLaedt(false);
-      return;
-    }
-    if (scopeMode === 'club' && !ctx.club) {
-      setTemplates([]);
+      setGeteilteTemplates([]);
       setLaedt(false);
       return;
     }
     setLaedt(true);
     setFehler(null);
     try {
-      const daten = await ladeTeamTemplatesApi(ctx.apiFetch);
+      const [daten, geteilt] = await Promise.all([
+        ladeTeamTemplatesApi(ctx.apiFetch),
+        ladeGeteilteTemplatesApi(ctx.apiFetch).catch(() => [] as TeamTemplateDto[]),
+      ]);
       setTemplates(daten.templates);
+      setGeteilteTemplates(geteilt);
+
+      if (deepLinkTemplateId && !erkannteHandoffId) {
+        const treffer =
+          daten.templates.find((t) => t.id === deepLinkTemplateId) ??
+          geteilt.find((t) => t.id === deepLinkTemplateId);
+        if (treffer) {
+          setGewaehltesTemplate(treffer);
+        }
+      }
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Vorlagen konnten nicht geladen werden.');
     } finally {
       setLaedt(false);
     }
-  }, [ctx.apiFetch, ctx.club, ctx.team, scopeMode]);
+  }, [ctx.apiFetch, ctx.space, deepLinkTemplateId, erkannteHandoffId, istUserScope]);
 
-  // Bei Scope-, Club- oder Team-Wechsel Auswahl zurücksetzen und neu laden (sofern kein aktiver Handoff)
   const scopeSchluessel = istUserScope
     ? `user:${ctx.user.uuid}`
-    : istClubScope
-      ? `club:${ctx.club?.id ?? ''}`
-      : `team:${ctx.club?.id ?? ''}:${ctx.team?.id ?? ''}`;
+    : `space:${ctx.space?.id ?? ''}:${ctx.space?.status ?? ''}:${ctx.effectiveRole ?? ''}`;
 
   useEffect(() => {
     if (!erkannteHandoffId) {
@@ -177,9 +196,11 @@ export function PdfmeAppView({
     onHandoffClosed?.();
   };
 
+  const aktiveListe = listenTab === 'geteilt' ? geteilteTemplates : templates;
+
   const gefilterteVorlagen = useMemo(() => {
     const q = suchbegriff.trim().toLowerCase();
-    return templates.filter((t) => {
+    return aktiveListe.filter((t) => {
       if (kategorieFilter !== 'alle' && t.category !== kategorieFilter) return false;
       if (!q) return true;
       return (
@@ -189,24 +210,13 @@ export function PdfmeAppView({
         KATEGORIE_LABELS[t.category].toLowerCase().includes(q)
       );
     });
-  }, [templates, suchbegriff, kategorieFilter]);
+  }, [aktiveListe, suchbegriff, kategorieFilter]);
 
-  const kontextTitel = istUserScope
-    ? 'Persönlicher Bereich'
-    : istClubScope
-      ? ctx.club?.name ?? 'Verein'
-      : ctx.team?.name ?? ctx.club?.name ?? 'Team';
-
-  if (scopeMode === 'team' && !ctx.team) {
-    return (
-      <section className="sideline-pdfme-root rounded-xl border border-sl-border bg-sl-surface p-6">
-        <h1 className="text-lg font-semibold text-sl-heading">PDF-Dokumente</h1>
-        <p className="mt-2 text-sm text-sl-muted">
-          Bitte wähle im oberen Kontext-Wechsler ein Team, einen Verein oder deinen persönlichen Bereich aus.
-        </p>
-      </section>
-    );
-  }
+  const kontextTitel = istUserScope ? 'Persönlicher Bereich' : (ctx.space?.name ?? 'Space');
+  const pfadAnzeige =
+    !istUserScope && ctx.spaceBreadcrumbs && ctx.spaceBreadcrumbs.length > 0
+      ? ctx.spaceBreadcrumbs.map((b) => b.name).join(' › ')
+      : null;
 
   return (
     <section className="sideline-pdfme-root space-y-5">
@@ -242,21 +252,52 @@ export function PdfmeAppView({
               }`}
             >
               <PencilRuler className="h-3.5 w-3.5" />
-              {istUserScope
-                ? 'Meine Vorlagen & Designer'
-                : istClubScope
-                  ? 'Vereins-Vorlagen & Designer'
-                  : 'Template-Designer & Katalog'}
+              {istUserScope ? 'Meine Vorlagen & Designer' : 'Space-Vorlagen & Designer'}
             </button>
           </div>
 
           <span className="text-xs text-sl-muted">
             {istUserScope
-              ? 'Persönlicher Bereich · Voller Designer- & Export-Zugriff'
-              : istClubScope
-                ? `${kontextTitel} · Vereins-Admin (Entwürfe vor Freigabe nur für Vereins-Admins sichtbar)`
-                : `${kontextTitel} · Admin-Zugriff (Entwürfe vor Freigabe nur für Admins sichtbar)`}
+              ? 'Persönlicher Bereich · Voller Designer-, Grant- & Export-Zugriff'
+              : `${pfadAnzeige ? `${pfadAnzeige} › ` : ''}${kontextTitel} · Space-Admin`}
           </span>
+        </div>
+      )}
+
+      {/* Status-Banner für LOCKED (423), ARCHIVED (409) & GUEST */}
+      {istGesperrt && modus === 'ausfuellen' && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-xl border border-sl-border bg-sl-surface px-4 py-2.5 text-xs text-sl-warning-text"
+        >
+          <Lock className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            Dieser Space ist aktuell gesperrt (HTTP 423). Du kannst freigegebene Vorlagen weiterhin
+            ausfüllen und als PDF exportieren.
+          </span>
+        </div>
+      )}
+
+      {istArchiviert && !istGesperrt && modus === 'ausfuellen' && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-xl border border-sl-border bg-sl-surface px-4 py-2.5 text-xs text-sl-warning-text"
+        >
+          <Archive className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            Archivierter Space (Nur-Lesen). Vorlagen können weiterhin ausgefüllt und exportiert
+            werden.
+          </span>
+        </div>
+      )}
+
+      {istGast && !istArchiviert && !istGesperrt && (
+        <div
+          role="status"
+          className="rounded-xl border border-sl-border bg-sl-surface px-4 py-2.5 text-xs text-sl-muted"
+        >
+          Gast-Zugang (Nur-Lesen): Du kannst freigegebene PDF-Vorlagen dieses Spaces ausfüllen und
+          herunterladen.
         </div>
       )}
 
@@ -265,12 +306,15 @@ export function PdfmeAppView({
           Vorausgefüllte Export-Daten werden geladen…
         </div>
       ) : modus === 'designer' && darfDesignen ? (
-        /* MODUS A: Template-Designer & Katalog */
-        <TeamTemplatesPanel
+        <SpaceTemplatesPanel
           panelId="pdfme-templates"
-          target="club"
-          club={ctx.club}
-          team={istClubScope ? null : ctx.team}
+          target="space"
+          space={ctx.space}
+          spaceBreadcrumbs={ctx.spaceBreadcrumbs}
+          effectiveRole={ctx.effectiveRole}
+          memberSpaces={ctx.memberSpaces}
+          isReadOnly={ctx.isReadOnly}
+          lockInfo={ctx.lockInfo}
           user={ctx.user}
           locale={ctx.locale}
           apiFetch={ctx.apiFetch}
@@ -297,6 +341,12 @@ export function PdfmeAppView({
 
             <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
               <span>{SCOPE_LABELS[gewaehltesTemplate.scopeType]}</span>
+              {gewaehltesTemplate.sharedViaGrant && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-sl-primary">Per Freigabe geteilt (Schreibgeschützt)</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span>{KATEGORIE_LABELS[gewaehltesTemplate.category]}</span>
               <span aria-hidden="true">·</span>
@@ -311,7 +361,7 @@ export function PdfmeAppView({
                   </span>
                 </>
               )}
-              {!istUserScope && !gewaehltesTemplate.published && (
+              {!istUserScope && !gewaehltesTemplate.published && !gewaehltesTemplate.sharedViaGrant && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-sl-warning-text">
@@ -332,10 +382,12 @@ export function PdfmeAppView({
             sourceModuleLabel={aktiverHandoff?.sourceModule ?? null}
             locale={ctx.locale}
             kontextLabel={kontextTitel}
+            accentColor={ctx.space?.accentColor}
+            authorName={ctx.user.vollerName || ctx.user.benutzername}
           />
         </div>
       ) : (
-        /* MODUS B2: Vorlagen-Auswahl für die Dokumenten-Erstellung */
+        /* MODUS B2: Vorlagen-Auswahl (inkl. Tab „Geteilt mit diesem Space“) */
         <div className="space-y-4">
           <header className="flex flex-wrap items-start justify-between gap-3 border-b border-sl-border pb-4">
             <div className="space-y-1">
@@ -344,10 +396,8 @@ export function PdfmeAppView({
               </h1>
               <p className="text-sm text-sl-muted">
                 {istUserScope
-                  ? 'Wähle eine deiner persönlichen Vorlagen aus, trage deine Daten ein und exportiere das fertige PDF.'
-                  : istClubScope
-                    ? 'Wähle eine freigegebene Vereins-Vorlage aus, fülle die Felder aus und lade dein fertiges PDF herunter.'
-                    : 'Wähle eine freigegebene Team-Vorlage aus, fülle die Felder aus und lade dein fertiges PDF herunter.'}
+                  ? 'Wähle eine deiner persönlichen oder mit dir geteilten Vorlagen aus und erstelle dein fertiges PDF.'
+                  : 'Wähle eine freigegebene oder mit diesem Space geteilte Vorlage aus, fülle die Felder aus und lade dein fertiges PDF herunter.'}
               </p>
             </div>
 
@@ -389,6 +439,34 @@ export function PdfmeAppView({
             </div>
           </header>
 
+          {/* Umschalter zwischen eigenen/Space-Vorlagen und per Grant geteilten Vorlagen */}
+          <div className="inline-flex items-center gap-1 rounded-lg border border-sl-border bg-sl-surface p-1">
+            <button
+              type="button"
+              onClick={() => setListenTab('eigene')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                listenTab === 'eigene'
+                  ? 'bg-sl-elevated text-sl-heading'
+                  : 'text-sl-muted hover:text-sl-primary'
+              }`}
+            >
+              {istUserScope ? 'Meine Vorlagen' : 'Vorlagen in diesem Space'} ({templates.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setListenTab('geteilt')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                listenTab === 'geteilt'
+                  ? 'bg-sl-elevated text-sl-heading'
+                  : 'text-sl-muted hover:text-sl-primary'
+              }`}
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              {istUserScope ? 'Mit mir geteilt' : 'Geteilt mit diesem Space'} (
+              {geteilteTemplates.length})
+            </button>
+          </div>
+
           {fehler && (
             <div
               role="alert"
@@ -414,22 +492,26 @@ export function PdfmeAppView({
             ) : gefilterteVorlagen.length === 0 ? (
               <div className="px-6 py-12 text-center space-y-3">
                 <p className="text-sm font-medium text-sl-heading">
-                  {templates.length === 0
-                    ? istUserScope
-                      ? 'Noch keine persönlichen PDF-Vorlagen vorhanden'
-                      : `Aktuell sind keine freigegebenen Vorlagen für ${kontextTitel} verfügbar`
+                  {aktiveListe.length === 0
+                    ? listenTab === 'geteilt'
+                      ? istUserScope
+                        ? 'Aktuell wurden keine fremden Vorlagen mit dir geteilt'
+                        : `Aktuell wurden keine externen Vorlagen mit „${kontextTitel}“ geteilt`
+                      : istUserScope
+                        ? 'Noch keine persönlichen PDF-Vorlagen vorhanden'
+                        : `Aktuell sind keine freigegebenen Vorlagen für ${kontextTitel} verfügbar`
                     : 'Keine Vorlagen entsprechen dem aktuellen Filter'}
                 </p>
                 <p className="mx-auto max-w-md text-xs text-sl-muted">
-                  {templates.length === 0
-                    ? darfDesignen
-                      ? 'Wechsle in den Template-Designer, um eine eigene Vorlage anzulegen, aus dem Katalog zu importieren oder bestehende Entwürfe freizugeben.'
-                      : istClubScope
-                        ? 'Sobald ein Vereins-Admin eine Vorlage für den Verein freigibt, erscheint sie hier zum Ausfüllen.'
-                        : 'Sobald ein Team-Admin eine Vorlage für das Team freigibt, erscheint sie hier zum Ausfüllen.'
+                  {aktiveListe.length === 0
+                    ? listenTab === 'geteilt'
+                      ? 'Trainer oder Admins können persönliche Vorlagen über „Teilen“ (Principal-Grant) ohne Duplikat für diesen Space freigeben.'
+                      : darfDesignen
+                        ? 'Wechsle in den Template-Designer, um eine Vorlage anzulegen, ein PDF als Hintergrund zu importieren oder Entwürfe freizugeben.'
+                        : 'Sobald ein Space-Admin eine Vorlage freigibt, erscheint sie hier zum Ausfüllen.'
                     : 'Filter oder Suchbegriff anpassen, um alle verfügbaren Vorlagen zu sehen.'}
                 </p>
-                {templates.length === 0 && darfDesignen && (
+                {listenTab === 'eigene' && templates.length === 0 && darfDesignen && (
                   <button
                     type="button"
                     onClick={() => setModus('designer')}
@@ -461,9 +543,14 @@ export function PdfmeAppView({
                           >
                             {tpl.name}
                           </button>
-                          {!istUserScope && !tpl.published && (
+                          {tpl.sharedViaGrant && (
+                            <span className="text-xs text-sl-primary">
+                              · Geteilt ({tpl.grantPermission ?? 'read'})
+                            </span>
+                          )}
+                          {!istUserScope && !tpl.published && !tpl.sharedViaGrant && (
                             <span className="text-xs text-sl-warning-text">
-                              · Entwurf (nur Admins)
+                              · Entwurf (nur Space-Admins)
                             </span>
                           )}
                         </div>

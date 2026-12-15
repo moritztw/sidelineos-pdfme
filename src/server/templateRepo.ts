@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Template } from '@pdfme/common';
-import type { PluginDbScope } from '@sidelineos/plugin-sdk';
+import type { GrantPermission, PluginDbScope } from '@sidelineos/plugin-sdk';
 import {
   GUELTIGE_KATALOG_KATEGORIEN,
   bereinigeTargetModules,
@@ -19,19 +19,17 @@ import {
   type PdfmeServerDeps,
 } from './catalogSync.ts';
 
-export type TemplateScopeTyp = 'user' | 'club' | 'team';
+export type TemplateScopeTyp = 'user' | 'space';
 
 export type TemplateScopeZiel =
   | { scopeType: 'user'; ownerUserUuid: string }
-  | { scopeType: 'club'; clubId: string }
-  | { scopeType: 'team'; clubId: string; teamId: string };
+  | { scopeType: 'space'; spaceId: string };
 
 export interface TeamTemplateDatensatz {
   id: string;
   scopeType: TemplateScopeTyp;
   ownerUserUuid: string | null;
-  clubId: string | null;
-  teamId: string | null;
+  spaceId: string | null;
   published: boolean;
   targetModules: string[];
   name: string;
@@ -50,11 +48,16 @@ export interface TeamTemplateDatensatz {
   updatedBy: string;
   createdAt: string;
   updatedAt: string;
+  /** Nur gesetzt, wenn die Vorlage über `ctx.grants` geteilt wurde. */
+  sharedViaGrant?: boolean;
+  grantPermission?: GrantPermission;
 }
 
 export interface ExportTemplateZusammenfassung {
   id: string;
   scopeType: TemplateScopeTyp;
+  spaceId: string | null;
+  sharedViaGrant: boolean;
   name: string;
   description: string;
   category: KatalogKategorie;
@@ -78,8 +81,10 @@ export interface ExportHandoffDatensatz {
 
 export interface ExportKontextFilter {
   userUuid: string;
-  clubId?: string | null;
-  teamId?: string | null;
+  /** Verifizierte Space-IDs, deren veröffentlichte Vorlagen sichtbar sind (aktueller Space + übergeordnete Breadcrumbs bzw. memberSpaces). */
+  spaceIds: string[];
+  /** Vorlagen-IDs, die über Core `ctx.grants` für den aktuellen Nutzer freigegeben wurden. */
+  grantedTemplateIds?: string[];
   moduleId?: string | null;
 }
 
@@ -87,8 +92,9 @@ interface TeamTemplateDbZeile {
   id: string;
   scope_type: string;
   owner_user_uuid: string | null;
-  club_id: string | null;
-  team_id: string | null;
+  space_id: string | null;
+  club_id?: string | null;
+  team_id?: string | null;
   published: boolean;
   target_modules: unknown;
   name: string;
@@ -120,7 +126,7 @@ interface ExportHandoffDbZeile {
 
 export const EXPORT_HANDOFF_TTL_MS = 30 * 60 * 1000; // 30 Minuten
 
-const SELECT_SPALTEN = `id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules, name,
+const SELECT_SPALTEN = `id, scope_type, owner_user_uuid, space_id, published, target_modules, name,
   description, category, domain, template_json, sample_data_json, base_pdf_storage_key,
   catalog_source_id, catalog_template_id, catalog_version, created_by, updated_by,
   created_at, updated_at`;
@@ -162,8 +168,8 @@ function parseStringArray(wert: unknown): string[] {
 }
 
 function parseScopeTyp(wert: string): TemplateScopeTyp {
-  if (wert === 'user' || wert === 'club' || wert === 'team') return wert;
-  return 'team';
+  if (wert === 'user') return 'user';
+  return 'space';
 }
 
 function bereinigeKategorie(raw: unknown): KatalogKategorie {
@@ -214,16 +220,24 @@ function baueScopeWhere(ziel: TemplateScopeZiel): { klausel: string; params: unk
       params: [ziel.ownerUserUuid],
     };
   }
-  if (ziel.scopeType === 'club') {
-    return {
-      klausel: `scope_type = 'club' AND club_id = $1 AND team_id IS NULL`,
-      params: [ziel.clubId],
-    };
-  }
   return {
-    klausel: `scope_type = 'team' AND club_id = $1 AND team_id = $2`,
-    params: [ziel.clubId, ziel.teamId],
+    klausel: `scope_type = 'space' AND space_id = $1`,
+    params: [ziel.spaceId],
   };
+}
+
+function dedupliziereIds(ids: readonly string[] | undefined): string[] {
+  if (!ids || ids.length === 0) return [];
+  const gesehen = new Set<string>();
+  const ergebnis: string[] = [];
+  for (const id of ids) {
+    const bereinigt = id.trim();
+    if (bereinigt && !gesehen.has(bereinigt)) {
+      gesehen.add(bereinigt);
+      ergebnis.push(bereinigt);
+    }
+  }
+  return ergebnis;
 }
 
 function baueExportSichtbarkeitWhere(kontext: ExportKontextFilter): {
@@ -233,18 +247,16 @@ function baueExportSichtbarkeitWhere(kontext: ExportKontextFilter): {
   const params: unknown[] = [kontext.userUuid];
   const zweige: string[] = [`(scope_type = 'user' AND owner_user_uuid = $1)`];
 
-  if (kontext.clubId) {
-    params.push(kontext.clubId);
-    const clubIdx = params.length;
-    zweige.push(`(scope_type = 'club' AND club_id = $${clubIdx} AND team_id IS NULL AND published = TRUE)`);
+  const spaceIds = dedupliziereIds(kontext.spaceIds);
+  if (spaceIds.length > 0) {
+    params.push(spaceIds);
+    zweige.push(`(scope_type = 'space' AND space_id = ANY($${params.length}::text[]) AND published = TRUE)`);
+  }
 
-    if (kontext.teamId) {
-      params.push(kontext.teamId);
-      const teamIdx = params.length;
-      zweige.push(
-        `(scope_type = 'team' AND club_id = $${clubIdx} AND team_id = $${teamIdx} AND published = TRUE)`
-      );
-    }
+  const grantIds = dedupliziereIds(kontext.grantedTemplateIds);
+  if (grantIds.length > 0) {
+    params.push(grantIds);
+    zweige.push(`(id = ANY($${params.length}::text[]))`);
   }
 
   let klausel = `(${zweige.join(' OR ')})`;
@@ -282,8 +294,7 @@ function mappeTeamTemplate(
     id: zeile.id,
     scopeType: parseScopeTyp(zeile.scope_type),
     ownerUserUuid: zeile.owner_user_uuid ?? null,
-    clubId: zeile.club_id ?? null,
-    teamId: zeile.team_id ?? null,
+    spaceId: zeile.space_id ?? zeile.team_id ?? zeile.club_id ?? null,
     published: Boolean(zeile.published),
     targetModules: parseStringArray(zeile.target_modules),
     name: zeile.name,
@@ -310,10 +321,21 @@ function mappeTeamTemplate(
   };
 }
 
-function mappeExportZusammenfassung(tpl: TeamTemplateDatensatz): ExportTemplateZusammenfassung {
+function mappeExportZusammenfassung(
+  tpl: TeamTemplateDatensatz,
+  grantIdSet: ReadonlySet<string>,
+  direkteSpaceIds: ReadonlySet<string>,
+  userUuid: string
+): ExportTemplateZusammenfassung {
+  const istDirektSichtbar =
+    (tpl.scopeType === 'user' && tpl.ownerUserUuid === userUuid) ||
+    (tpl.scopeType === 'space' && Boolean(tpl.spaceId && direkteSpaceIds.has(tpl.spaceId) && tpl.published));
+
   return {
     id: tpl.id,
     scopeType: tpl.scopeType,
+    spaceId: tpl.spaceId,
+    sharedViaGrant: !istDirektSichtbar && grantIdSet.has(tpl.id),
     name: tpl.name,
     description: tpl.description,
     category: tpl.category,
@@ -384,9 +406,52 @@ export async function holeTemplate(
 }
 
 /**
- * Ebenenübergreifende Abfrage aller für den Nutzer im aktuellen Kontext nutzbaren Export-Templates
- * (eigene user-Templates + freigegebene club-Templates + freigegebene team-Templates),
- * optional gefiltert auf eine SidelineOS-Modul-ID (`target_modules`).
+ * Lädt beliebige Vorlagen anhand ihrer IDs — ausschließlich nach vorheriger Autorisierung
+ * über Core-`ctx.grants.listAccessibleForCurrentUser` / `canCurrentUserAccess`.
+ */
+export async function listeTemplatesNachIds(
+  db: PluginDbScope,
+  templateIds: readonly string[],
+  grantRechte?: ReadonlyMap<string, GrantPermission>
+): Promise<TeamTemplateDatensatz[]> {
+  const bereinigt = dedupliziereIds(templateIds);
+  if (bereinigt.length === 0) return [];
+  const res = await db.query<TeamTemplateDbZeile>(
+    `SELECT ${SELECT_SPALTEN}
+     FROM team_templates
+     WHERE id = ANY($1::text[])
+     ORDER BY updated_at DESC`,
+    [bereinigt]
+  );
+  const leer = new Map<string, string>();
+  return res.rows.map((z) => {
+    const mapped = mappeTeamTemplate(z, leer);
+    return {
+      ...mapped,
+      sharedViaGrant: true,
+      grantPermission: grantRechte?.get(mapped.id) ?? 'read',
+    };
+  });
+}
+
+export async function holeTemplateNachId(
+  db: PluginDbScope,
+  templateId: string
+): Promise<TeamTemplateDatensatz | null> {
+  const res = await db.query<TeamTemplateDbZeile>(
+    `SELECT ${SELECT_SPALTEN}
+     FROM team_templates
+     WHERE id = $1`,
+    [templateId]
+  );
+  if (!res.rows[0]) return null;
+  return mappeTeamTemplate(res.rows[0], new Map());
+}
+
+/**
+ * Ebenenübergreifende Abfrage aller für den Nutzer im aktuellen Kontext nutzbaren Export-Templates:
+ * eigene user-Vorlagen + veröffentlichte Vorlagen aller verifizierten Spaces (aktueller Space +
+ * übergeordnete Breadcrumbs bzw. memberSpaces) + per `ctx.grants` freigegebene Vorlagen.
  */
 export async function listeExportTemplatesFuerKontext(
   db: PluginDbScope,
@@ -401,12 +466,15 @@ export async function listeExportTemplatesFuerKontext(
     params
   );
   const leer = new Map<string, string>();
-  return res.rows.map((z) => mappeExportZusammenfassung(mappeTeamTemplate(z, leer)));
+  const grantSet = new Set(dedupliziereIds(kontext.grantedTemplateIds));
+  const spaceSet = new Set(dedupliziereIds(kontext.spaceIds));
+  return res.rows.map((z) =>
+    mappeExportZusammenfassung(mappeTeamTemplate(z, leer), grantSet, spaceSet, kontext.userUuid)
+  );
 }
 
 /**
- * Lädt ein einzelnes Template über alle für den Nutzer im aktuellen Kontext zugelassenen Ebenen
- * (eigene user-Templates + freigegebene club-/team-Templates).
+ * Lädt ein einzelnes Template über alle für den Nutzer im aktuellen Kontext zugelassenen Ebenen & Grants.
  */
 export async function findeExportTemplateFuerKontext(
   db: PluginDbScope,
@@ -415,8 +483,8 @@ export async function findeExportTemplateFuerKontext(
 ): Promise<TeamTemplateDatensatz | null> {
   const { klausel, params } = baueExportSichtbarkeitWhere({
     userUuid: kontext.userUuid,
-    clubId: kontext.clubId,
-    teamId: kontext.teamId,
+    spaceIds: kontext.spaceIds,
+    grantedTemplateIds: kontext.grantedTemplateIds,
   });
   const idIdx = params.length + 1;
   const res = await db.query<TeamTemplateDbZeile>(
@@ -427,6 +495,40 @@ export async function findeExportTemplateFuerKontext(
   );
   if (!res.rows[0]) return null;
   return mappeTeamTemplate(res.rows[0], new Map());
+}
+
+/**
+ * Parametrisierte Volltextsuche für die globale SidelineOS-Suche (⌘K / `searchEntities`).
+ */
+export async function sucheSichtbareTemplates(
+  db: PluginDbScope,
+  kontext: ExportKontextFilter,
+  suchbegriff: string,
+  limit = 10
+): Promise<TeamTemplateDatensatz[]> {
+  const bereinigt = suchbegriff.trim();
+  if (!bereinigt) return [];
+  const { klausel, params } = baueExportSichtbarkeitWhere({
+    userUuid: kontext.userUuid,
+    spaceIds: kontext.spaceIds,
+    grantedTemplateIds: kontext.grantedTemplateIds,
+  });
+  const suchMuster = `%${bereinigt.replace(/[%_\\]/g, '\\$&')}%`;
+  const suchIdx = params.length + 1;
+  const limitIdx = params.length + 2;
+  const begrenztesLimit = Math.max(1, Math.min(10, Math.floor(limit)));
+
+  const res = await db.query<TeamTemplateDbZeile>(
+    `SELECT ${SELECT_SPALTEN}
+     FROM team_templates
+     WHERE ${klausel}
+       AND (name ILIKE $${suchIdx} OR description ILIKE $${suchIdx} OR category ILIKE $${suchIdx})
+     ORDER BY updated_at DESC
+     LIMIT $${limitIdx}`,
+    [...params, suchMuster, begrenztesLimit]
+  );
+  const leer = new Map<string, string>();
+  return res.rows.map((z) => mappeTeamTemplate(z, leer));
 }
 
 export async function erstelleExportHandoff(
@@ -457,7 +559,6 @@ export async function erstelleExportHandoff(
       ? params.fileName.trim().slice(0, 120)
       : null;
 
-  // Abgelaufene Handoffs des Nutzers direkt aufräumen
   await db.query(
     `DELETE FROM export_handoffs WHERE user_uuid = $1 AND expires_at <= $2`,
     [params.userUuid, jetzt.toISOString()]
@@ -553,7 +654,7 @@ export async function erstelleTemplate(
       ? input.basePdfStorageKey.trim()
       : null;
 
-  // Persönliche Templates sind für den Besitzer direkt nutzbar; Team- & Vereins-Templates erfordern explizite Freigabe
+  // Persönliche Vorlagen sind direkt nutzbar; Space-Vorlagen starten standardmäßig als Entwurf bis zur Freigabe
   const published =
     input.ziel.scopeType === 'user'
       ? input.published !== undefined
@@ -563,27 +664,22 @@ export async function erstelleTemplate(
 
   const id = `tpl-${crypto.randomUUID().slice(0, 12)}`;
   const ownerUserUuid = input.ziel.scopeType === 'user' ? input.ziel.ownerUserUuid : null;
-  const clubId =
-    input.ziel.scopeType === 'team' || input.ziel.scopeType === 'club'
-      ? input.ziel.clubId
-      : null;
-  const teamId = input.ziel.scopeType === 'team' ? input.ziel.teamId : null;
+  const spaceId = input.ziel.scopeType === 'space' ? input.ziel.spaceId : null;
 
   const res = await db.query<TeamTemplateDbZeile>(
     `INSERT INTO team_templates (
-       id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules,
+       id, scope_type, owner_user_uuid, space_id, published, target_modules,
        name, description, category, domain,
        template_json, sample_data_json, base_pdf_storage_key,
        created_by, updated_by
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $15)
+     VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $14)
      RETURNING ${SELECT_SPALTEN}`,
     [
       id,
       input.ziel.scopeType,
       ownerUserUuid,
-      clubId,
-      teamId,
+      spaceId,
       published,
       targetModules,
       name,
@@ -740,8 +836,8 @@ export async function loescheTemplate(
 }
 
 /**
- * Copy-on-Import: Übernimmt ein Katalog-Template als eigenständige Kopie im User-, Club- oder Team-Scope.
- * Team- & Club-Importe starten standardmäßig als Entwurf (published = false) bis zur expliziten Freigabe.
+ * Copy-on-Import: Übernimmt ein Katalog-Template als eigenständige Kopie im User- oder Space-Scope.
+ * Space-Importe starten standardmäßig als Entwurf (published = false) bis zur expliziten Freigabe.
  */
 export async function importiereKatalogTemplate(
   db: PluginDbScope,
@@ -781,27 +877,22 @@ export async function importiereKatalogTemplate(
 
   const id = `tpl-${crypto.randomUUID().slice(0, 12)}`;
   const ownerUserUuid = params.ziel.scopeType === 'user' ? params.ziel.ownerUserUuid : null;
-  const clubId =
-    params.ziel.scopeType === 'team' || params.ziel.scopeType === 'club'
-      ? params.ziel.clubId
-      : null;
-  const teamId = params.ziel.scopeType === 'team' ? params.ziel.teamId : null;
+  const spaceId = params.ziel.scopeType === 'space' ? params.ziel.spaceId : null;
 
   const res = await db.query<TeamTemplateDbZeile>(
     `INSERT INTO team_templates (
-       id, scope_type, owner_user_uuid, club_id, team_id, published, target_modules,
+       id, scope_type, owner_user_uuid, space_id, published, target_modules,
        name, description, category, domain,
        template_json, sample_data_json, catalog_source_id, catalog_template_id,
        catalog_version, created_by, updated_by
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $17)
+     VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $16)
      RETURNING ${SELECT_SPALTEN}`,
     [
       id,
       params.ziel.scopeType,
       ownerUserUuid,
-      clubId,
-      teamId,
+      spaceId,
       published,
       targetModules,
       name,

@@ -7,31 +7,35 @@ import zlib from 'node:zlib';
 import { BLANK_A4_PDF } from '@pdfme/common';
 import { generate } from '@pdfme/generator';
 import { text } from '@pdfme/schemas';
+import { PDFME_SCHEMA_PLUGINS } from '../src/shared/pdfmePlugins.ts';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 
-const GUELTIGE_PERMISSIONS = new Set([
+const GUELTIGE_PERMISSIONS_V3 = new Set([
   'db:plugin-schema',
   'storage:user-rw',
-  'storage:team-rw',
-  'storage:club-rw',
+  'storage:space-rw',
   'notifications:send',
   'notifications:channel',
   'share:public-links',
+  'grants:manage',
+  'metrics:emit',
   'theme:presets',
   'ui:home-widget',
   'ui:profile-tab',
+  'ui:entity-slot',
   'ui:account-panel',
-  'ui:club-panel',
+  'ui:space-panel',
   'ui:system-panel',
   'storage:provider',
   'storage:driver',
-  'core:org-manage',
+  'core:spaces-manage',
   'core:users-manage',
   'core:plugins-manage',
   'core:storage-quota-manage',
   'core:storage-nodes-manage',
   'public:routes',
+  'guest:routes',
   'dev:git-install',
 ]);
 
@@ -47,10 +51,17 @@ const GUELTIGE_ICONS = new Set([
   'store',
   'git-branch',
   'shield',
+  'calendar',
+  'bar-chart-3',
+  'activity',
+  'share-2',
+  'clock',
+  'file-text',
+  'globe',
 ]);
 
 const GUELTIGE_SURFACES = new Set(['app', 'headless', 'system']);
-const GUELTIGE_SCOPES = new Set(['user', 'club', 'team', 'global']);
+const GUELTIGE_SCOPES_V3 = new Set(['user', 'space', 'global']);
 
 test('package.json pinnt alle @pdfme/*-Pakete exakt ohne Caret/Tilde auf 6.2.8', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
@@ -63,46 +74,130 @@ test('package.json pinnt alle @pdfme/*-Pakete exakt ohne Caret/Tilde auf 6.2.8',
   }
 });
 
-test('plugin.json erfüllt alle SDK-v2.0-Regeln (surface: app, Multi-Scope user/club/team, Admin-Panels)', async () => {
+test('PDFME_SCHEMA_PLUGINS registriert alle 19 eingebauten @pdfme/schemas v6.2.8 Plugins', () => {
+  const registrierteTypen = new Set(
+    Object.values(PDFME_SCHEMA_PLUGINS).map((p) => p.propPanel?.defaultSchema?.type)
+  );
+  const erwarteteTypen = [
+    'text',
+    'multiVariableText',
+    'table',
+    'list',
+    'image',
+    'svg',
+    'signature',
+    'qrcode',
+    'code128',
+    'checkbox',
+    'select',
+    'radioGroup',
+    'date',
+    'dateTime',
+    'time',
+    'line',
+    'rectangle',
+    'ellipse',
+    'circleMark',
+  ];
+  for (const typ of erwarteteTypen) {
+    assert.ok(registrierteTypen.has(typ), `Schema-Plugin-Typ "${typ}" fehlt in PDFME_SCHEMA_PLUGINS`);
+  }
+  assert.equal(Object.keys(PDFME_SCHEMA_PLUGINS).length, 19);
+});
+
+test('plugin.json erfüllt alle SDK-v3.0-Regeln (Unified Space Model, creation, Grants, Metrics, entityRoutes)', async () => {
   const raw = await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8');
   const manifest = JSON.parse(raw);
 
   assert.equal(manifest.id, 'pdfme');
   assert.match(manifest.id, /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/);
   assert.ok(manifest.name.trim().length > 0);
-  assert.match(manifest.version, /^\d+\.\d+\.\d+/);
-  assert.equal(manifest.sdkVersion, '2.0');
-  assert.equal(manifest.minCoreVersion, '0.2.0');
+  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.sdkVersion, '3.0');
+  assert.equal(manifest.minCoreVersion, '0.3.0');
+  assert.equal(manifest.catalogCategory, 'creation');
   assert.ok(GUELTIGE_ICONS.has(manifest.icon));
 
   assert.ok(Array.isArray(manifest.permissions));
   for (const perm of manifest.permissions) {
-    assert.ok(GUELTIGE_PERMISSIONS.has(perm), `Unbekannte SDK-v2-Permission: ${perm}`);
+    assert.ok(GUELTIGE_PERMISSIONS_V3.has(perm), `Unbekannte SDK-v3-Permission: ${perm}`);
   }
+  assert.ok(manifest.permissions.includes('db:plugin-schema'));
   assert.ok(manifest.permissions.includes('storage:user-rw'));
-  assert.ok(manifest.permissions.includes('storage:club-rw'));
-  assert.ok(manifest.permissions.includes('storage:team-rw'));
-  assert.ok(manifest.permissions.includes('ui:club-panel'));
+  assert.ok(manifest.permissions.includes('storage:space-rw'));
+  assert.ok(manifest.permissions.includes('grants:manage'));
+  assert.ok(manifest.permissions.includes('metrics:emit'));
+  assert.ok(manifest.permissions.includes('ui:space-panel'));
   assert.ok(manifest.permissions.includes('ui:system-panel'));
 
   assert.equal(manifest.navigation.surface, 'app');
+  assert.equal(manifest.navigation.section, 'creation');
   assert.ok(GUELTIGE_SURFACES.has(manifest.navigation.surface));
-  assert.ok(Array.isArray(manifest.navigation.scopes) && manifest.navigation.scopes.length > 0);
+  assert.deepEqual(manifest.navigation.scopes, ['user', 'space']);
   for (const scope of manifest.navigation.scopes) {
-    assert.ok(GUELTIGE_SCOPES.has(scope), `Unbekannter Scope: ${scope}`);
+    assert.ok(GUELTIGE_SCOPES_V3.has(scope), `Unbekannter Scope: ${scope}`);
   }
-  assert.ok(manifest.navigation.scopes.includes('user'));
-  assert.ok(manifest.navigation.scopes.includes('club'));
-  assert.ok(manifest.navigation.scopes.includes('team'));
 
   assert.ok(Array.isArray(manifest.navigation.settingsPanels));
-  const teamPanel = manifest.navigation.settingsPanels.find((p) => p.id === 'pdfme-templates');
+  const spacePanel = manifest.navigation.settingsPanels.find((p) => p.id === 'pdfme-templates');
   const sysPanel = manifest.navigation.settingsPanels.find((p) => p.id === 'pdfme-catalog');
-  assert.ok(teamPanel, 'Team-Admin-Panel pdfme-templates fehlt');
-  assert.equal(teamPanel.target, 'club');
-  assert.deepEqual(teamPanel.requiredTeamRoles, ['TEAM_ADMIN']);
+  assert.ok(spacePanel, 'Space-Admin-Panel pdfme-templates fehlt');
+  assert.equal(spacePanel.target, 'space');
+  assert.deepEqual(spacePanel.requiredRoles, ['SPACE_ADMIN']);
   assert.ok(sysPanel, 'System-Panel pdfme-catalog fehlt');
   assert.equal(sysPanel.target, 'system');
+
+  assert.ok(Array.isArray(manifest.entityRoutes));
+  const tplRoute = manifest.entityRoutes.find((r) => r.entityType === 'template');
+  assert.ok(tplRoute, 'entityRoute für template fehlt');
+  assert.equal(tplRoute.routePattern, '/template/:id');
+});
+
+test('Docs-as-Code-Standard erfüllt: exakt 4 Hauptsektionen, Pflicht-Frontmatter, Logo, README & sync-docs.yml', async () => {
+  const docsEintraege = await fs.readdir(path.join(ROOT_DIR, 'docs'));
+  const topLevelMd = docsEintraege.filter((f) => f.endsWith('.md')).sort();
+  assert.deepEqual(topLevelMd, [
+    '01-ueberblick.md',
+    '02-nutzer-dokumentation.md',
+    '03-administration.md',
+    '04-entwicklung.md',
+  ]);
+
+  const pflichtDateien = [
+    'docs/assets/sidelineos-logo.svg',
+    'docs/04-entwicklung/plugin-integration.md',
+    '.github/workflows/sync-docs.yml',
+    'README.md',
+  ];
+  for (const rel of pflichtDateien) {
+    const stat = await fs.stat(path.join(ROOT_DIR, rel));
+    assert.ok(stat.size > 50, `${rel} ist leer oder fehlt`);
+  }
+
+  const dokuDateien = [
+    { rel: 'docs/01-ueberblick.md', section: 'ueberblick' },
+    { rel: 'docs/02-nutzer-dokumentation.md', section: 'nutzer' },
+    { rel: 'docs/03-administration.md', section: 'administration' },
+    { rel: 'docs/04-entwicklung.md', section: 'entwicklung' },
+    { rel: 'docs/04-entwicklung/plugin-integration.md', section: 'entwicklung' },
+  ];
+  for (const { rel, section } of dokuDateien) {
+    const content = await fs.readFile(path.join(ROOT_DIR, rel), 'utf8');
+    assert.match(content, /^---\n[\s\S]+?\n---/, `${rel}: YAML-Frontmatter fehlt`);
+    assert.match(content, new RegExp(`section:\\s*${section}\\b`), `${rel}: falsche section`);
+    assert.match(content, /pluginId:\s*"pdfme"/, `${rel}: pluginId fehlt`);
+    assert.match(content, /category:\s*"creation"/, `${rel}: category fehlt`);
+  }
+
+  const readme = await fs.readFile(path.join(ROOT_DIR, 'README.md'), 'utf8');
+  assert.match(readme, /docs\/assets\/sidelineos-logo\.svg/);
+  assert.match(readme, /SDK:\s*\*\*`v3\.0`\*\*/);
+  assert.match(readme, /AGPL-3\.0/);
+
+  const syncWf = await fs.readFile(path.join(ROOT_DIR, '.github/workflows/sync-docs.yml'), 'utf8');
+  assert.match(syncWf, /DOC_SLUG:\s*pdfme/);
+  assert.match(syncWf, /rsync -a --delete/);
+  assert.match(syncWf, /DOCS_SYNC_TOKEN/);
 });
 
 test('dist/client.js ist ein autarkes Einzel-Bundle ohne relative Chunk-Imports (dev-git-tools-kompatibel)', async () => {
@@ -111,7 +206,6 @@ test('dist/client.js ist ein autarkes Einzel-Bundle ohne relative Chunk-Imports 
   assert.match(bundleCode, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(bundleCode, /from\s*["']react\/jsx-runtime["']/);
   assert.match(bundleCode, /from\s*["']lucide-react["']/);
-  // Kritisch: keine relativen Chunk-Imports (./*.js), damit SidelineOS-dev-git-tools nicht 404t
   assert.doesNotMatch(bundleCode, /from\s*["']\.\/[^"']+\.js["']/);
   assert.match(bundleCode, /\bbg-sl-surface\b/);
   assert.match(bundleCode, /\bbg-sl-canvas\b/);
@@ -134,7 +228,6 @@ test('dist/client.css enthält kompiliertes, auf .sideline-pdfme-root gescoptes 
   assert.match(css, /pl-9/);
   assert.match(css, /lg\\:flex-row/);
   assert.match(css, /top-1\\\/2/);
-  // Kritisch: keine ungescopten :root- oder *-Resets, die SidelineOS-Core überschreiben
   assert.doesNotMatch(css, /(?:^|\n):root,\s*:host\s*\{/);
   assert.doesNotMatch(css, /(?:^|\n)\*,\s*::before,\s*::after/);
 });
@@ -208,14 +301,14 @@ test('@pdfme/generator erzeugt ein gültiges PDF-Dokument (%PDF-) unter Node.js'
   assert.ok(bytes.length > 500);
 });
 
-test('plugin.json und package.json sind auf derselben Release-Version (0.4.0) und check:release ist im Workflow verankert', async () => {
+test('plugin.json und package.json sind auf derselben Release-Version (0.3.0) und check:release ist im Workflow verankert', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'package.json'), 'utf8'));
   const manifest = JSON.parse(await fs.readFile(path.join(ROOT_DIR, 'plugin.json'), 'utf8'));
   const workflow = await fs.readFile(
     path.join(ROOT_DIR, '.github/workflows/release.yml'),
     'utf8'
   );
-  assert.equal(manifest.version, '0.4.0');
+  assert.equal(manifest.version, '0.3.0');
   assert.equal(pkg.version, manifest.version);
   assert.ok(pkg.scripts?.['check:release'], 'Script check:release fehlt in package.json');
   assert.match(workflow, /npm ci --legacy-peer-deps/);

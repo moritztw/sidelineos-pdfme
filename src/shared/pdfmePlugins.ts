@@ -1,29 +1,162 @@
-import type { Plugin, Template } from '@pdfme/common';
+import type { BlankPdf, GeneratorOptions, Plugin, Template, UIOptions } from '@pdfme/common';
 import {
+  barcodes,
   checkbox,
+  circleMark,
   date,
+  dateTime,
+  ellipse,
   image,
   line,
+  list,
   multiVariableText,
+  radioGroup,
   rectangle,
+  select,
+  signature,
+  svg,
   table,
   text,
+  time,
 } from '@pdfme/schemas';
 
 /**
  * Verbindliche Registry aller unterstützten pdfme-6.2.8-Schema-Plugins.
- * Wird identisch im Browser (Designer, Viewer, Client-Export) und im Node-Server-Renderer genutzt.
+ * Wird identisch im Browser (Designer, Form, Viewer, Client-Export) und im Node-Server-Renderer genutzt.
  */
 export const PDFME_SCHEMA_PLUGINS: Record<string, Plugin<any>> = {
   Text: text,
   'Variablen-Text': multiVariableText,
   Tabelle: table,
+  Liste: list,
   Bild: image,
+  'Vektor (SVG)': svg,
+  Unterschrift: signature,
+  'QR-Code': barcodes.qrcode,
+  'Barcode (128)': barcodes.code128,
+  Checkbox: checkbox,
+  Auswahl: select,
+  Optionsgruppe: radioGroup,
+  Datum: date,
+  'Datum & Zeit': dateTime,
+  Uhrzeit: time,
   Linie: line,
   Rechteck: rectangle,
-  Checkbox: checkbox,
-  Datum: date,
+  Ellipse: ellipse,
+  'Kreis-Markierung': circleMark,
 };
+
+export interface SeitenformatVorlage {
+  id: 'a4-hoch' | 'a4-quer' | 'a5-hoch' | 'a5-quer' | 'letter-hoch' | 'letter-quer';
+  label: string;
+  width: number;
+  height: number;
+  padding: [number, number, number, number];
+}
+
+export const SEITENFORMAT_VORLAGEN: readonly SeitenformatVorlage[] = [
+  { id: 'a4-hoch', label: 'A4 Hochformat (210 × 297 mm)', width: 210, height: 297, padding: [15, 15, 15, 15] },
+  { id: 'a4-quer', label: 'A4 Querformat (297 × 210 mm)', width: 297, height: 210, padding: [12, 12, 12, 12] },
+  { id: 'a5-hoch', label: 'A5 Hochformat (148 × 210 mm)', width: 148, height: 210, padding: [12, 12, 12, 12] },
+  { id: 'a5-quer', label: 'A5 Querformat (210 × 148 mm)', width: 210, height: 148, padding: [10, 10, 10, 10] },
+  { id: 'letter-hoch', label: 'US Letter Hochformat (216 × 279 mm)', width: 215.9, height: 279.4, padding: [15, 15, 15, 15] },
+  { id: 'letter-quer', label: 'US Letter Querformat (279 × 216 mm)', width: 279.4, height: 215.9, padding: [12, 12, 12, 12] },
+] as const;
+
+export function istBlankBasePdf(basePdf: Template['basePdf']): basePdf is BlankPdf {
+  return (
+    Boolean(basePdf) &&
+    typeof basePdf === 'object' &&
+    !Array.isArray(basePdf) &&
+    'width' in basePdf &&
+    'height' in basePdf
+  );
+}
+
+export function ermittleSeitenformatInfo(template: Template): {
+  istCustomPdf: boolean;
+  presetId: SeitenformatVorlage['id'] | 'custom';
+  label: string;
+} {
+  if (!istBlankBasePdf(template.basePdf)) {
+    return {
+      istCustomPdf: true,
+      presetId: 'custom',
+      label: `PDF-Hintergrund (${Math.max(1, template.schemas.length)} Seite(n))`,
+    };
+  }
+  const { width, height } = template.basePdf;
+  const treffer = SEITENFORMAT_VORLAGEN.find(
+    (v) => Math.abs(v.width - width) < 1 && Math.abs(v.height - height) < 1
+  );
+  if (treffer) {
+    return { istCustomPdf: false, presetId: treffer.id, label: treffer.label };
+  }
+  return {
+    istCustomPdf: false,
+    presetId: 'custom',
+    label: `${Math.round(width)} × ${Math.round(height)} mm`,
+  };
+}
+
+export function wendeSeitenformatAn(
+  template: Template,
+  presetId: SeitenformatVorlage['id']
+): Template {
+  const vorlage = SEITENFORMAT_VORLAGEN.find((v) => v.id === presetId) ?? SEITENFORMAT_VORLAGEN[0];
+  const geklont = structuredClone(template);
+  const bestehendeStaticSchemas =
+    istBlankBasePdf(geklont.basePdf) && geklont.basePdf.staticSchema
+      ? geklont.basePdf.staticSchema
+      : undefined;
+
+  geklont.basePdf = {
+    width: vorlage.width,
+    height: vorlage.height,
+    padding: [...vorlage.padding] as [number, number, number, number],
+    ...(bestehendeStaticSchemas ? { staticSchema: bestehendeStaticSchemas } : {}),
+  };
+  return geklont;
+}
+
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+/**
+ * Erzeugt ein SidelineOS-kompatibles @pdfme/ui Theme-Objekt aus einer Hex-Akzentfarbe.
+ */
+export function bauePdfmeUiTheme(accentColor?: string | null): UIOptions['theme'] | undefined {
+  const farbe = typeof accentColor === 'string' ? accentColor.trim() : '';
+  if (!HEX_COLOR_REGEX.test(farbe)) {
+    return undefined;
+  }
+  return {
+    token: {
+      colorPrimary: farbe,
+    },
+  };
+}
+
+/**
+ * Erzeugt standardisierte PDF-Metadaten für @pdfme/generator (Client & Server identisch).
+ */
+export function bauePdfGeneratorOptionen(meta: {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string[];
+}): GeneratorOptions {
+  const optionen: GeneratorOptions = {
+    creator: 'SidelineOS PDF-Templates (pdfme)',
+    producer: 'SidelineOS / pdfme 6.2.8',
+  };
+  if (meta.title?.trim()) optionen.title = meta.title.trim().slice(0, 140);
+  if (meta.author?.trim()) optionen.author = meta.author.trim().slice(0, 120);
+  if (meta.subject?.trim()) optionen.subject = meta.subject.trim().slice(0, 200);
+  if (meta.keywords && meta.keywords.length > 0) {
+    optionen.keywords = meta.keywords.map((k) => k.trim()).filter(Boolean).slice(0, 20);
+  }
+  return optionen;
+}
 
 export interface TemplateFeldInfo {
   name: string;
@@ -43,12 +176,14 @@ export function extrahiereTemplateFelder(template: Template): TemplateFeldInfo[]
     const seite = template.schemas[pageIndex] ?? [];
     for (const feld of seite) {
       if (!feld || typeof feld !== 'object') continue;
-      const name = typeof (feld as { name?: unknown }).name === 'string'
-        ? (feld as { name: string }).name.trim()
-        : '';
-      const type = typeof (feld as { type?: unknown }).type === 'string'
-        ? (feld as { type: string }).type.trim()
-        : 'text';
+      const name =
+        typeof (feld as { name?: unknown }).name === 'string'
+          ? (feld as { name: string }).name.trim()
+          : '';
+      const type =
+        typeof (feld as { type?: unknown }).type === 'string'
+          ? (feld as { type: string }).type.trim()
+          : 'text';
       if (!name || gesehen.has(name)) continue;
       gesehen.add(name);
       felder.push({
@@ -132,7 +267,6 @@ export function fuelleInputDatensatzMitDefaults(
     }
   }
 
-  // Wenn das Template bearbeitbare Felder hat, 1:1 mappen; zusätzliche unbekannte Schlüssel ignorieren
   if (erlaubteFelder.size > 0) {
     for (const feldName of erlaubteFelder) {
       if (Object.prototype.hasOwnProperty.call(normalisiert, feldName)) {

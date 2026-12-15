@@ -1,17 +1,25 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import type { Template } from '@pdfme/common';
-import type { PluginSettingsPanelProps } from '@sidelineos/plugin-sdk';
+import type {
+  PluginSettingsPanelProps,
+  PrincipalRef,
+  ResourceGrantRecord,
+} from '@sidelineos/plugin-sdk';
 import {
+  Archive,
   ArrowLeft,
   Copy,
   DownloadCloud,
   EyeOff,
   FileText,
+  FileUp,
   Globe,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
   Search,
+  Share2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -21,6 +29,10 @@ import {
   type KatalogKategorie,
 } from '../shared/catalogContract.ts';
 import {
+  konvertierePdfZuTemplate,
+  parseTemplateJsonImport,
+} from '../shared/pdfImport.ts';
+import {
   SPIKE_BEISPIEL_DATEN,
   SPIKE_STANDARD_TEMPLATE,
   kloneTemplate,
@@ -29,18 +41,21 @@ import { PdfmeDesignerView } from './PdfmeDesignerView.tsx';
 import {
   KATEGORIE_LABELS,
   aktualisiereTeamTemplateApi,
+  entzieheTemplateGrantApi,
   erstelleTeamTemplateApi,
+  erstelleTemplateGrantApi,
   formatiereZeitpunkt,
   importiereKatalogTemplateApi,
   ladeKatalogTemplatesApi,
   ladeTeamTemplatesApi,
+  ladeTemplateGrantsApi,
   loescheTeamTemplateApi,
   rendereTemplateUeberServerApi,
   type KatalogTemplateDto,
   type TeamTemplateDto,
 } from './pdfmeApi.ts';
 
-type BasisVorlageTyp = 'starter' | 'a4-hoch' | 'a4-quer';
+type BasisVorlageTyp = 'starter' | 'a4-hoch' | 'a4-quer' | 'a5-hoch';
 
 function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
   templateJson: Template;
@@ -52,16 +67,18 @@ function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
       sampleData: structuredClone(SPIKE_BEISPIEL_DATEN),
     };
   }
-  const quer = typ === 'a4-quer';
-  const breite = quer ? 297 : 210;
-  const hoehe = quer ? 210 : 297;
-  const rand = quer ? 12 : 15;
+  const abmessungen =
+    typ === 'a4-quer'
+      ? { breite: 297, hoehe: 210, rand: 12 }
+      : typ === 'a5-hoch'
+        ? { breite: 148, hoehe: 210, rand: 12 }
+        : { breite: 210, hoehe: 297, rand: 15 };
   return {
     templateJson: {
       basePdf: {
-        width: breite,
-        height: hoehe,
-        padding: [rand, rand, rand, rand],
+        width: abmessungen.breite,
+        height: abmessungen.hoehe,
+        padding: [abmessungen.rand, abmessungen.rand, abmessungen.rand, abmessungen.rand],
       },
       schemas: [
         [
@@ -69,8 +86,8 @@ function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
             name: 'documentTitle',
             type: 'text',
             content: titel,
-            position: { x: rand, y: rand },
-            width: breite - rand * 2,
+            position: { x: abmessungen.rand, y: abmessungen.rand },
+            width: abmessungen.breite - abmessungen.rand * 2,
             height: 12,
             fontSize: 16,
             fontColor: '#0f172a',
@@ -82,32 +99,33 @@ function erstelleBasisTemplate(typ: BasisVorlageTyp, titel: string): {
   };
 }
 
-const MODUL_VORSCHLAEGE = ['playbook', 'attendance', 'roster', 'gameday', 'video'] as const;
+const MODUL_VORSCHLAEGE = ['playbook', 'attendance', 'calendar', 'video', 'stats'] as const;
 
-export interface TeamTemplatesPanelProps extends PluginSettingsPanelProps {
-  /** 'user' für persönlichen Bereich, 'club' für Vereins-Ebene, 'team' (Default) für Team-Ebene. */
-  scopeMode?: 'user' | 'club' | 'team';
+export interface SpaceTemplatesPanelProps extends PluginSettingsPanelProps {
+  /** 'user' für persönlichen Bereich (/me), 'space' (Default) für Space-Ebene (/spaces/:id). */
+  scopeMode?: 'user' | 'space';
   /** Optionaler Direktwechsel in den Ausfüll-/Export-Modus (aus HauptAnsicht). */
   onOpenFillMode?: (tpl: TeamTemplateDto) => void;
 }
 
-export function TeamTemplatesPanel({
-  club,
-  team,
+export function SpaceTemplatesPanel({
+  space,
+  memberSpaces = [],
+  isReadOnly: propReadOnly,
+  lockInfo,
   user,
   locale,
   apiFetch,
-  scopeMode = 'team',
+  scopeMode = 'space',
   onOpenFillMode,
-}: TeamTemplatesPanelProps) {
+}: SpaceTemplatesPanelProps) {
   const istUserScope = scopeMode === 'user';
-  const istClubScope = scopeMode === 'club';
-  const [ansicht, setAnsicht] = useState<'team' | 'katalog'>('team');
+  const [ansicht, setAnsicht] = useState<'space' | 'katalog'>('space');
   const [templates, setTemplates] = useState<TeamTemplateDto[]>([]);
   const [katalogTemplates, setKatalogTemplates] = useState<KatalogTemplateDto[]>([]);
   const [backendReadOnly, setBackendReadOnly] = useState(false);
 
-  const [laedtTeam, setLaedtTeam] = useState(true);
+  const [laedtListe, setLaedtListe] = useState(true);
   const [laedtKatalog, setLaedtKatalog] = useState(false);
   const [katalogGeladen, setKatalogGeladen] = useState(false);
 
@@ -117,13 +135,16 @@ export function TeamTemplatesPanel({
   const [suchbegriff, setSuchbegriff] = useState('');
   const [kategorieFilter, setKategorieFilter] = useState<'alle' | KatalogKategorie>('alle');
 
-  // Formular "Neue Vorlage"
+  // Formular "Neue Vorlage" (inkl. optionalem PDF-/JSON-Direktimport)
   const [neuOffen, setNeuOffen] = useState(false);
   const [neuName, setNeuName] = useState('');
   const [neuBeschreibung, setNeuBeschreibung] = useState('');
   const [neuKategorie, setNeuKategorie] = useState<KatalogKategorie>('general');
   const [neuBasis, setNeuBasis] = useState<BasisVorlageTyp>('starter');
   const [neuTargetModulesText, setNeuTargetModulesText] = useState('');
+  const [neuImportTemplate, setNeuImportTemplate] = useState<Template | null>(null);
+  const [neuImportHinweis, setNeuImportHinweis] = useState<string | null>(null);
+  const [neuAcroForm, setNeuAcroForm] = useState(true);
   const [erstelltGerade, setErstelltGerade] = useState(false);
 
   // Aktiver Editor
@@ -136,46 +157,50 @@ export function TeamTemplatesPanel({
   const [editorDirty, setEditorDirty] = useState(false);
   const [speichertEditor, setSpeichertEditor] = useState(false);
 
+  // Principal-Grants-Freigabe-Panel (SDK v3.0 `ctx.grants`)
+  const [freigabeTemplate, setFreigabeTemplate] = useState<TeamTemplateDto | null>(null);
+  const [freigabeGrants, setFreigabeGrants] = useState<ResourceGrantRecord[]>([]);
+  const [laedtGrants, setLaedtGrants] = useState(false);
+  const [zielPrincipalAuswahl, setZielPrincipalAuswahl] = useState('');
+  const [eigenerPrincipalText, setEigenerPrincipalText] = useState('');
+  const [speichertGrant, setSpeichertGrant] = useState(false);
+
   // Aktionen
   const [aktionId, setAktionId] = useState<string | null>(null);
   const [loeschBestaetigungId, setLoeschBestaetigungId] = useState<string | null>(null);
 
+  const istArchiviert = !istUserScope && space?.status === 'ARCHIVED';
+  const istGesperrt = !istUserScope && space?.status === 'LOCKED';
   const isReadOnly = istUserScope
     ? false
-    : istClubScope
-      ? Boolean(backendReadOnly)
-      : Boolean(team?.status === 'ARCHIVED' || backendReadOnly);
-  const teamId = scopeMode === 'team' ? team?.id : undefined;
-  const kontextBereit = istUserScope
-    ? Boolean(user?.uuid)
-    : istClubScope
-      ? Boolean(club?.id)
-      : Boolean(team?.id);
-  const kontextLabel = istUserScope
-    ? 'Persönlicher Bereich'
-    : istClubScope
-      ? club?.name ?? 'Verein'
-      : team?.name ?? 'Team';
-  const scopeZielWort = istClubScope ? 'Verein' : 'Team';
+    : Boolean(propReadOnly || istArchiviert || istGesperrt || backendReadOnly);
 
-  const ladeTeamTemplates = useCallback(async () => {
+  const kontextBereit = istUserScope ? Boolean(user?.uuid) : Boolean(space?.id);
+  const kontextLabel = istUserScope ? 'Persönlicher Bereich' : (space?.name ?? 'Space');
+  const aktiveLockInfo = lockInfo ?? (
+    space?.lockOwnerNode
+      ? { ownerNode: space.lockOwnerNode, expiresAt: space.lockExpiresAt ?? null }
+      : null
+  );
+
+  const ladeTemplates = useCallback(async () => {
     if (!kontextBereit) {
       setTemplates([]);
-      setLaedtTeam(false);
+      setLaedtListe(false);
       return;
     }
-    setLaedtTeam(true);
+    setLaedtListe(true);
     setFehler(null);
     try {
-      const daten = await ladeTeamTemplatesApi(apiFetch, teamId);
+      const daten = await ladeTeamTemplatesApi(apiFetch);
       setTemplates(daten.templates);
       setBackendReadOnly(Boolean(daten.isReadOnly));
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Vorlagen konnten nicht geladen werden.');
     } finally {
-      setLaedtTeam(false);
+      setLaedtListe(false);
     }
-  }, [apiFetch, kontextBereit, teamId]);
+  }, [apiFetch, kontextBereit]);
 
   const ladeKatalog = useCallback(async () => {
     if (!kontextBereit) return;
@@ -192,19 +217,15 @@ export function TeamTemplatesPanel({
     }
   }, [apiFetch, kontextBereit]);
 
-  // Bei Scope-/Team-Wechsel Editor schließen und Liste neu laden
-  const scopeKey = istUserScope
-    ? `user:${user?.uuid ?? ''}`
-    : istClubScope
-      ? `club:${club?.id ?? ''}`
-      : `team:${team?.id ?? ''}`;
+  const scopeKey = istUserScope ? `user:${user?.uuid ?? ''}` : `space:${space?.id ?? ''}`;
   useEffect(() => {
     setAktivesTemplate(null);
+    setFreigabeTemplate(null);
     setLoeschBestaetigungId(null);
     setNeuOffen(false);
     setHinweis(null);
-    void ladeTeamTemplates();
-  }, [scopeKey, ladeTeamTemplates]);
+    void ladeTemplates();
+  }, [scopeKey, ladeTemplates]);
 
   useEffect(() => {
     if (ansicht === 'katalog' && !katalogGeladen && kontextBereit) {
@@ -224,6 +245,71 @@ export function TeamTemplatesPanel({
     setHinweis(null);
   }, []);
 
+  const oeffneFreigaben = useCallback(
+    async (tpl: TeamTemplateDto) => {
+      setFreigabeTemplate(tpl);
+      setFreigabeGrants([]);
+      setLaedtGrants(true);
+      setFehler(null);
+      const ersteOption = memberSpaces.find((m) => m.spaceId !== tpl.spaceId);
+      setZielPrincipalAuswahl(ersteOption ? `space:${ersteOption.spaceId}` : '');
+      setEigenerPrincipalText('');
+      try {
+        const grants = await ladeTemplateGrantsApi(apiFetch, tpl.id);
+        setFreigabeGrants(grants);
+      } catch (err) {
+        setFehler(err instanceof Error ? err.message : 'Freigaben konnten nicht geladen werden.');
+      } finally {
+        setLaedtGrants(false);
+      }
+    },
+    [apiFetch, memberSpaces]
+  );
+
+  const handleGrantHinzufuegen = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!freigabeTemplate || isReadOnly) return;
+    const rawZiel = (eigenerPrincipalText.trim() || zielPrincipalAuswahl.trim()) as PrincipalRef;
+    if (!rawZiel) {
+      setFehler('Bitte einen Ziel-Space oder einen Principal (z. B. space:<id>) wählen.');
+      return;
+    }
+
+    setSpeichertGrant(true);
+    setFehler(null);
+    try {
+      const neu = await erstelleTemplateGrantApi(apiFetch, freigabeTemplate.id, {
+        grantee: rawZiel,
+        permission: 'read',
+      });
+      setFreigabeGrants((prev) => [
+        neu,
+        ...prev.filter((g) => g.granteePrincipal !== neu.granteePrincipal),
+      ]);
+      setEigenerPrincipalText('');
+      setHinweis(`Vorlage „${freigabeTemplate.name}“ lesend für ${rawZiel} freigegeben.`);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Freigabe konnte nicht erteilt werden.');
+    } finally {
+      setSpeichertGrant(false);
+    }
+  };
+
+  const handleGrantEntziehen = async (grantee: PrincipalRef) => {
+    if (!freigabeTemplate || isReadOnly) return;
+    setSpeichertGrant(true);
+    setFehler(null);
+    try {
+      await entzieheTemplateGrantApi(apiFetch, freigabeTemplate.id, grantee);
+      setFreigabeGrants((prev) => prev.filter((g) => g.granteePrincipal !== grantee));
+      setHinweis(`Freigabe für ${grantee} entzogen.`);
+    } catch (err) {
+      setFehler(err instanceof Error ? err.message : 'Freigabe konnte nicht entzogen werden.');
+    } finally {
+      setSpeichertGrant(false);
+    }
+  };
+
   const toggleModulInText = (aktuell: string, modulId: string): string => {
     const teile = aktuell
       .split(',')
@@ -232,6 +318,38 @@ export function TeamTemplatesPanel({
     const existiert = teile.includes(modulId);
     const neu = existiert ? teile.filter((t) => t !== modulId) : [...teile, modulId];
     return neu.join(', ');
+  };
+
+  const handleNeuDateiImport = async (event: ChangeEvent<HTMLInputElement>) => {
+    const datei = event.target.files?.[0];
+    event.target.value = '';
+    if (!datei) return;
+    setFehler(null);
+    try {
+      if (datei.name.toLowerCase().endsWith('.json') || datei.type === 'application/json') {
+        const text = await datei.text();
+        const parsed = parseTemplateJsonImport(text);
+        setNeuImportTemplate(parsed);
+        const felder = parsed.schemas.reduce((sum, s) => sum + s.length, 0);
+        setNeuImportHinweis(`JSON-Import bereit: ${datei.name} (${felder} Felder).`);
+      } else {
+        const bytes = new Uint8Array(await datei.arrayBuffer());
+        const res = await konvertierePdfZuTemplate(bytes, { acroFormUebernehmen: neuAcroForm });
+        setNeuImportTemplate(res.template);
+        setNeuImportHinweis(
+          `PDF-Hintergrund bereit: ${datei.name} (${res.pageCount} Seite(n)` +
+            (res.erkannteFelder > 0 ? `, ${res.erkannteFelder} AcroForm-Felder` : '') +
+            ').'
+        );
+      }
+      if (!neuName.trim()) {
+        setNeuName(datei.name.replace(/\.(pdf|template\.json|json)$/i, '').slice(0, 120));
+      }
+    } catch (err) {
+      setNeuImportTemplate(null);
+      setNeuImportHinweis(null);
+      setFehler(err instanceof Error ? err.message : 'Datei konnte nicht importiert werden.');
+    }
   };
 
   const handleTemplateErstellen = async (event: FormEvent) => {
@@ -243,26 +361,26 @@ export function TeamTemplatesPanel({
     try {
       const name = neuName.trim();
       const targetModules = bereinigeTargetModules(neuTargetModulesText);
-      const { templateJson, sampleData } = erstelleBasisTemplate(neuBasis, name);
-      const erstellt = await erstelleTeamTemplateApi(
-        apiFetch,
-        {
-          name,
-          description: neuBeschreibung.trim(),
-          category: neuKategorie,
-          domain: 'core',
-          templateJson,
-          sampleData,
-          targetModules,
-        },
-        teamId
-      );
+      const basis = neuImportTemplate
+        ? { templateJson: neuImportTemplate, sampleData: [] }
+        : erstelleBasisTemplate(neuBasis, name);
+      const erstellt = await erstelleTeamTemplateApi(apiFetch, {
+        name,
+        description: neuBeschreibung.trim(),
+        category: neuKategorie,
+        domain: 'core',
+        templateJson: basis.templateJson,
+        sampleData: basis.sampleData,
+        targetModules,
+      });
       setTemplates((prev) => [erstellt, ...prev]);
       setNeuName('');
       setNeuBeschreibung('');
       setNeuKategorie('general');
       setNeuBasis('starter');
       setNeuTargetModulesText('');
+      setNeuImportTemplate(null);
+      setNeuImportHinweis(null);
       setNeuOffen(false);
       oeffneEditor(erstellt);
     } catch (err) {
@@ -280,20 +398,15 @@ export function TeamTemplatesPanel({
       try {
         const bereinigterName = editorName.trim() || aktivesTemplate.name;
         const targetModules = bereinigeTargetModules(editorTargetModulesText);
-        const aktualisiert = await aktualisiereTeamTemplateApi(
-          apiFetch,
-          aktivesTemplate.id,
-          {
-            name: bereinigterName,
-            description: editorBeschreibung.trim(),
-            category: editorKategorie,
-            templateJson,
-            sampleData,
-            targetModules,
-            ...(istUserScope ? {} : { published: editorPublished }),
-          },
-          teamId
-        );
+        const aktualisiert = await aktualisiereTeamTemplateApi(apiFetch, aktivesTemplate.id, {
+          name: bereinigterName,
+          description: editorBeschreibung.trim(),
+          category: editorKategorie,
+          templateJson,
+          sampleData,
+          targetModules,
+          ...(istUserScope ? {} : { published: editorPublished }),
+        });
         setAktivesTemplate(aktualisiert);
         setEditorName(aktualisiert.name);
         setEditorBeschreibung(aktualisiert.description);
@@ -319,7 +432,6 @@ export function TeamTemplatesPanel({
       isReadOnly,
       istUserScope,
       kontextBereit,
-      teamId,
     ]
   );
 
@@ -328,14 +440,9 @@ export function TeamTemplatesPanel({
       if (!aktivesTemplate || !kontextBereit) {
         throw new Error('Kein aktives Template ausgewählt.');
       }
-      return rendereTemplateUeberServerApi(
-        apiFetch,
-        aktivesTemplate.id,
-        { inputs },
-        teamId
-      );
+      return rendereTemplateUeberServerApi(apiFetch, aktivesTemplate.id, { inputs });
     },
-    [aktivesTemplate, apiFetch, kontextBereit, teamId]
+    [aktivesTemplate, apiFetch, kontextBereit]
   );
 
   const handleFreigabeUmschalten = async (tpl: TeamTemplateDto) => {
@@ -345,17 +452,14 @@ export function TeamTemplatesPanel({
     setHinweis(null);
     try {
       const neuStatus = !tpl.published;
-      const aktualisiert = await aktualisiereTeamTemplateApi(
-        apiFetch,
-        tpl.id,
-        { published: neuStatus },
-        teamId
-      );
+      const aktualisiert = await aktualisiereTeamTemplateApi(apiFetch, tpl.id, {
+        published: neuStatus,
+      });
       setTemplates((prev) => prev.map((t) => (t.id === aktualisiert.id ? aktualisiert : t)));
       setHinweis(
         neuStatus
-          ? `Vorlage „${aktualisiert.name}“ für alle ${istClubScope ? 'Vereins' : 'Team'}-Mitglieder freigegeben.`
-          : `Freigabe für „${aktualisiert.name}“ zurückgezogen (nur noch für Admins sichtbar).`
+          ? `Vorlage „${aktualisiert.name}“ für alle Mitglieder in „${kontextLabel}“ freigegeben.`
+          : `Freigabe für „${aktualisiert.name}“ zurückgezogen (nur noch für Space-Admins sichtbar).`
       );
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Freigabe-Status konnte nicht geändert werden.');
@@ -370,19 +474,15 @@ export function TeamTemplatesPanel({
     setFehler(null);
     setHinweis(null);
     try {
-      const kopie = await erstelleTeamTemplateApi(
-        apiFetch,
-        {
-          name: `${quelle.name} (Kopie)`.slice(0, 120),
-          description: quelle.description,
-          category: quelle.category,
-          domain: quelle.domain,
-          templateJson: kloneTemplate(quelle.templateJson),
-          sampleData: quelle.sampleData,
-          targetModules: quelle.targetModules,
-        },
-        teamId
-      );
+      const kopie = await erstelleTeamTemplateApi(apiFetch, {
+        name: `${quelle.name} (Kopie)`.slice(0, 120),
+        description: quelle.description,
+        category: quelle.category,
+        domain: quelle.domain,
+        templateJson: kloneTemplate(quelle.templateJson),
+        sampleData: quelle.sampleData,
+        targetModules: quelle.targetModules,
+      });
       setTemplates((prev) => [kopie, ...prev]);
       setHinweis(
         istUserScope
@@ -402,7 +502,7 @@ export function TeamTemplatesPanel({
     setFehler(null);
     setHinweis(null);
     try {
-      await loescheTeamTemplateApi(apiFetch, templateId, teamId);
+      await loescheTeamTemplateApi(apiFetch, templateId);
       setTemplates((prev) => prev.filter((t) => t.id !== templateId));
       setLoeschBestaetigungId(null);
       setHinweis('Vorlage gelöscht.');
@@ -424,22 +524,18 @@ export function TeamTemplatesPanel({
     setFehler(null);
     setHinweis(null);
     try {
-      const importiert = await importiereKatalogTemplateApi(
-        apiFetch,
-        {
-          sourceId,
-          catalogTemplateId,
-          ...(customName ? { name: customName } : {}),
-        },
-        teamId
-      );
+      const importiert = await importiereKatalogTemplateApi(apiFetch, {
+        sourceId,
+        catalogTemplateId,
+        ...(customName ? { name: customName } : {}),
+      });
       setTemplates((prev) => [importiert, ...prev]);
-      setAnsicht('team');
+      setAnsicht('space');
       oeffneEditor(importiert);
       setHinweis(
         istUserScope
           ? `Vorlage „${importiert.name}“ in deinen persönlichen Bereich importiert.`
-          : `Vorlage „${importiert.name}“ als Entwurf importiert — über „Für ${scopeZielWort} freigegeben“ aktivierbar.`
+          : `Vorlage „${importiert.name}“ als Entwurf importiert — über „Für Space freigegeben“ aktivierbar.`
       );
     } catch (err) {
       setFehler(err instanceof Error ? err.message : 'Katalog-Import fehlgeschlagen.');
@@ -448,7 +544,7 @@ export function TeamTemplatesPanel({
     }
   };
 
-  const gefilterteTeamTemplates = useMemo(() => {
+  const gefilterteTemplates = useMemo(() => {
     const q = suchbegriff.trim().toLowerCase();
     return templates.filter((t) => {
       if (kategorieFilter !== 'alle' && t.category !== kategorieFilter) return false;
@@ -476,13 +572,22 @@ export function TeamTemplatesPanel({
     });
   }, [katalogTemplates, suchbegriff, kategorieFilter]);
 
+  const beschreibePrincipal = (principal: string): string => {
+    if (principal.startsWith('space:')) {
+      const sid = principal.slice('space:'.length);
+      const fund = memberSpaces.find((m) => m.spaceId === sid);
+      return fund ? `Space: ${fund.name} (${fund.kind})` : principal;
+    }
+    return principal;
+  };
+
   if (!kontextBereit) {
     return (
       <section className="sideline-pdfme-root rounded-xl border border-sl-border bg-sl-surface p-6">
         <h1 className="text-lg font-semibold text-sl-heading">PDF-Templates</h1>
         <p className="mt-2 text-sm text-sl-muted">
-          Bitte zuerst im oberen Kontext-Wechsler ein aktives Team auswählen. PDF-Vorlagen werden
-          je Team getrennt verwaltet.
+          Bitte zuerst im Kontext-Wechsler einen aktiven Space oder deinen persönlichen Bereich
+          auswählen.
         </p>
       </section>
     );
@@ -528,7 +633,7 @@ export function TeamTemplatesPanel({
                   <>
                     <span aria-hidden="true">·</span>
                     <span className={editorPublished ? 'text-sl-success-text' : 'text-sl-warning-text'}>
-                      {editorPublished ? `Für ${scopeZielWort} freigegeben` : 'Entwurf (nur Admins)'}
+                      {editorPublished ? 'Für Space freigegeben' : 'Entwurf (nur Space-Admins)'}
                     </span>
                   </>
                 )}
@@ -536,14 +641,6 @@ export function TeamTemplatesPanel({
                 <span className="font-mono tabular-nums">
                   Geändert {formatiereZeitpunkt(aktivesTemplate.updatedAt)}
                 </span>
-                {aktivesTemplate.catalogTemplateId && aktivesTemplate.catalogVersion && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono">
-                      Katalog-Basis v{aktivesTemplate.catalogVersion}
-                    </span>
-                  </>
-                )}
               </div>
             </div>
           </div>
@@ -555,7 +652,6 @@ export function TeamTemplatesPanel({
           )}
         </header>
 
-        {/* Kompakte Metadaten-Leiste (editierbar bei aktivem Kontext) */}
         {!isReadOnly && (
           <div className="grid grid-cols-1 gap-3 rounded-xl border border-sl-border bg-sl-surface p-4 md:grid-cols-12">
             <div className="md:col-span-4 space-y-1">
@@ -599,9 +695,7 @@ export function TeamTemplatesPanel({
                 value={editorBeschreibung}
                 onChange={(e) => setEditorBeschreibung(e.target.value)}
                 placeholder={
-                  istUserScope
-                    ? 'Persönliche Notiz…'
-                    : `Verwendungszweck im ${scopeZielWort}…`
+                  istUserScope ? 'Persönliche Notiz…' : 'Verwendungszweck in diesem Space…'
                 }
                 className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-sm text-sl-primary"
               />
@@ -615,7 +709,7 @@ export function TeamTemplatesPanel({
                     onChange={(e) => setEditorPublished(e.target.checked)}
                     className="h-4 w-4 rounded border-sl-border accent-sl-accent"
                   />
-                  Für {scopeZielWort} freigegeben
+                  Für Space freigegeben
                 </label>
               </div>
             )}
@@ -630,7 +724,7 @@ export function TeamTemplatesPanel({
                   type="text"
                   value={editorTargetModulesText}
                   onChange={(e) => setEditorTargetModulesText(e.target.value)}
-                  placeholder="z. B. playbook, roster"
+                  placeholder="z. B. playbook, calendar, attendance"
                   className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 font-mono text-xs text-sl-primary"
                 />
               </div>
@@ -678,7 +772,9 @@ export function TeamTemplatesPanel({
           sampleData={aktivesTemplate.sampleData}
           readOnly={isReadOnly}
           locale={locale}
-          teamName={kontextLabel}
+          kontextName={kontextLabel}
+          accentColor={space?.accentColor}
+          authorName={user?.vollerName || user?.benutzername}
           saving={speichertEditor}
           onSave={handleTemplateSpeichern}
           onServerRender={handleServerRender}
@@ -689,7 +785,7 @@ export function TeamTemplatesPanel({
   }
 
   // =========================================================================
-  // Übersichts-Ansicht (Eigene/Team-Vorlagen & Katalog-Browser)
+  // Übersichts-Ansicht (Vorlagen, Freigaben & Katalog-Browser)
   // =========================================================================
   return (
     <section className="sideline-pdfme-root space-y-5">
@@ -700,10 +796,8 @@ export function TeamTemplatesPanel({
           </h1>
           <p className="text-sm text-sl-muted">
             {istUserScope
-              ? 'Persönliche PDF-Vorlagen gestalten, für Ziel-Module markieren oder aus dem Katalog übernehmen.'
-              : istClubScope
-                ? 'Vereinsweite PDF-Vorlagen gestalten, Ziel-Module verknüpfen und nach Prüfung für alle Vereinsmitglieder freigeben.'
-                : 'Team-Vorlagen gestalten, Ziel-Module verknüpfen und nach Prüfung für Team-Mitglieder freigeben.'}
+              ? 'Persönliche PDF-Vorlagen gestalten, für Ziel-Module markieren oder ohne Kopie per Principal-Grant für Spaces freigeben.'
+              : 'Space-Vorlagen gestalten, bestehende PDFs als Hintergrund importieren, Ziel-Module verknüpfen und nach Prüfung freigeben.'}
           </p>
         </div>
 
@@ -711,7 +805,7 @@ export function TeamTemplatesPanel({
           <button
             type="button"
             onClick={() => {
-              setAnsicht('team');
+              setAnsicht('space');
               setNeuOffen((prev) => !prev);
               setFehler(null);
             }}
@@ -723,19 +817,56 @@ export function TeamTemplatesPanel({
         )}
       </header>
 
+      {/* Read-Only-Banner für ARCHIVED (409) & LOCKED (423) */}
+      {istGesperrt && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-xl border border-sl-border bg-sl-surface px-4 py-3 text-xs text-sl-warning-text"
+        >
+          <Lock className="h-4 w-4 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-semibold">Space vorübergehend gesperrt (HTTP 423):</span>{' '}
+            Änderungen sind deaktiviert, bestehende Vorlagen können weiterhin angesehen und als PDF
+            exportiert werden.
+            {aktiveLockInfo?.ownerNode && (
+              <span className="ml-1 font-mono text-sl-muted">
+                Knoten: {aktiveLockInfo.ownerNode}
+                {aktiveLockInfo.expiresAt
+                  ? ` · bis ${formatiereZeitpunkt(aktiveLockInfo.expiresAt)}`
+                  : ''}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {istArchiviert && !istGesperrt && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-xl border border-sl-border bg-sl-surface px-4 py-3 text-xs text-sl-warning-text"
+        >
+          <Archive className="h-4 w-4 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-semibold">Archivierter Space (Nur-Lesen):</span> Änderungen an
+            Vorlagen sind gesperrt; bestehende PDF-Vorlagen bleiben zum Ansehen und Exportieren
+            verfügbar.
+          </div>
+        </div>
+      )}
+
       {/* Segmented View Switcher + Filterleiste */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex items-center gap-1 rounded-lg border border-sl-border bg-sl-surface p-1">
           <button
             type="button"
-            onClick={() => setAnsicht('team')}
+            onClick={() => setAnsicht('space')}
             className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              ansicht === 'team'
+              ansicht === 'space'
                 ? 'bg-sl-elevated text-sl-heading'
                 : 'text-sl-muted hover:text-sl-primary'
             }`}
           >
-            {istUserScope ? 'Eigene Vorlagen' : istClubScope ? 'Vereins-Vorlagen' : 'Team-Vorlagen'} ({templates.length})
+            {istUserScope ? 'Eigene Vorlagen' : 'Space-Vorlagen'} ({templates.length})
           </button>
           <button
             type="button"
@@ -805,14 +936,129 @@ export function TeamTemplatesPanel({
         </div>
       )}
 
-      {/* Formular "Neue Team-Vorlage" */}
-      {neuOffen && !isReadOnly && ansicht === 'team' && (
+      {/* Principal-Grants-Freigabe-Panel (Inline, ohne Modal-Wildwuchs) */}
+      {freigabeTemplate && (
+        <div className="rounded-xl border border-sl-border bg-sl-surface p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-sl-heading">
+                Vorlage ohne Kopie teilen — „{freigabeTemplate.name}“
+              </h2>
+              <p className="text-xs text-sl-muted">
+                Per Principal-Grant (SDK v3.0) können andere Spaces oder Personen diese Vorlage
+                lesend ausfüllen und exportieren; das Original bleibt in deiner Hand.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFreigabeTemplate(null)}
+              className="rounded-md p-1 text-sl-muted hover:bg-sl-elevated hover:text-sl-primary"
+              aria-label="Freigaben schließen"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {!isReadOnly && (
+            <form
+              onSubmit={(e) => void handleGrantHinzufuegen(e)}
+              className="grid grid-cols-1 gap-3 md:grid-cols-12"
+            >
+              <div className="md:col-span-5 space-y-1">
+                <label htmlFor="pdfme-grant-space" className="block text-xs text-sl-muted">
+                  Ziel-Space auswählen
+                </label>
+                <select
+                  id="pdfme-grant-space"
+                  value={zielPrincipalAuswahl}
+                  onChange={(e) => setZielPrincipalAuswahl(e.target.value)}
+                  className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-xs text-sl-primary"
+                >
+                  <option value="">— Space wählen —</option>
+                  {memberSpaces
+                    .filter((m) => m.spaceId !== freigabeTemplate.spaceId)
+                    .map((m) => (
+                      <option key={m.spaceId} value={`space:${m.spaceId}`}>
+                        {m.name} ({m.kind}, Tiefe {m.depth})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="md:col-span-5 space-y-1">
+                <label htmlFor="pdfme-grant-custom" className="block text-xs text-sl-muted">
+                  Oder Principal direkt (user:&lt;uuid&gt; / space-role:&lt;id&gt;:STAFF)
+                </label>
+                <input
+                  id="pdfme-grant-custom"
+                  type="text"
+                  value={eigenerPrincipalText}
+                  onChange={(e) => setEigenerPrincipalText(e.target.value)}
+                  placeholder="Optional: space-role:spc-team:STAFF"
+                  className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 font-mono text-xs text-sl-primary"
+                />
+              </div>
+              <div className="md:col-span-2 flex items-end">
+                <button
+                  type="submit"
+                  disabled={speichertGrant}
+                  className="w-full rounded-lg bg-sl-accent px-3 py-2 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap"
+                >
+                  {speichertGrant ? 'Teilt…' : 'Freigeben'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="border-t border-sl-border pt-3">
+            {laedtGrants ? (
+              <p className="text-xs text-sl-muted">Aktive Freigaben werden geladen…</p>
+            ) : freigabeGrants.length === 0 ? (
+              <p className="text-xs text-sl-muted">
+                Aktuell gibt es noch keine externen Freigaben für diese Vorlage.
+              </p>
+            ) : (
+              <div className="divide-y divide-sl-border">
+                {freigabeGrants.map((grant) => (
+                  <div
+                    key={grant.id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-sl-primary">
+                        {beschreibePrincipal(grant.granteePrincipal)}
+                      </div>
+                      <div className="font-mono text-sl-muted">
+                        {grant.granteePrincipal} · Recht: {grant.permission}
+                      </div>
+                    </div>
+                    {!isReadOnly && (
+                      <button
+                        type="button"
+                        disabled={speichertGrant}
+                        onClick={() => void handleGrantEntziehen(grant.granteePrincipal)}
+                        className="rounded-lg border border-sl-border bg-sl-canvas px-2.5 py-1 text-xs font-medium text-sl-danger-text hover:bg-sl-elevated disabled:opacity-50"
+                      >
+                        Entziehen
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Formular "Neue Vorlage" inkl. optionalem PDF-/JSON-Import */}
+      {neuOffen && !isReadOnly && ansicht === 'space' && (
         <form
           onSubmit={(e) => void handleTemplateErstellen(e)}
           className="rounded-xl border border-sl-border bg-sl-surface p-5 space-y-4"
         >
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-sl-heading">Neue Team-Vorlage anlegen</h2>
+            <h2 className="text-sm font-semibold text-sl-heading">
+              {istUserScope ? 'Neue persönliche Vorlage anlegen' : 'Neue Space-Vorlage anlegen'}
+            </h2>
             <button
               type="button"
               onClick={() => setNeuOffen(false)}
@@ -864,13 +1110,15 @@ export function TeamTemplatesPanel({
               </label>
               <select
                 id="pdfme-new-base"
+                disabled={Boolean(neuImportTemplate)}
                 value={neuBasis}
                 onChange={(e) => setNeuBasis(e.target.value as BasisVorlageTyp)}
-                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
+                className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary disabled:opacity-50"
               >
                 <option value="starter">A4 Hochformat — SidelineOS Starter-Layout</option>
                 <option value="a4-hoch">A4 Hochformat — Leer (210 × 297 mm)</option>
                 <option value="a4-quer">A4 Querformat — Leer (297 × 210 mm)</option>
+                <option value="a5-hoch">A5 Hochformat — Leer (148 × 210 mm)</option>
               </select>
             </div>
 
@@ -882,7 +1130,7 @@ export function TeamTemplatesPanel({
                 id="pdfme-new-desc"
                 type="text"
                 maxLength={500}
-                placeholder={`Wofür wird diese Vorlage genutzt?`}
+                placeholder="Wofür wird diese Vorlage genutzt?"
                 value={neuBeschreibung}
                 onChange={(e) => setNeuBeschreibung(e.target.value)}
                 className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 text-sm text-sl-primary"
@@ -896,11 +1144,53 @@ export function TeamTemplatesPanel({
               <input
                 id="pdfme-new-modules"
                 type="text"
-                placeholder="z. B. playbook, attendance, roster"
+                placeholder="z. B. playbook, attendance, calendar"
                 value={neuTargetModulesText}
                 onChange={(e) => setNeuTargetModulesText(e.target.value)}
                 className="w-full rounded-lg border border-sl-border bg-sl-canvas px-3 py-2 font-mono text-xs text-sl-primary"
               />
+            </div>
+
+            {/* Optionaler Direkt-Import aus bestehendem PDF (basePdf/AcroForm) oder JSON */}
+            <div className="md:col-span-12 rounded-lg border border-sl-border bg-sl-canvas/60 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sl-border bg-sl-surface px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated">
+                    <FileUp className="h-3.5 w-3.5" />
+                    PDF oder Template-JSON importieren
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf,application/json,.json"
+                      onChange={(e) => void handleNeuDateiImport(e)}
+                      className="hidden"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-xs text-sl-muted cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={neuAcroForm}
+                      onChange={(e) => setNeuAcroForm(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-sl-border accent-sl-accent"
+                    />
+                    AcroForm-Felder aus PDF übernehmen
+                  </label>
+                </div>
+                {neuImportTemplate && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNeuImportTemplate(null);
+                      setNeuImportHinweis(null);
+                    }}
+                    className="text-xs text-sl-danger-text hover:underline"
+                  >
+                    Import verwerfen
+                  </button>
+                )}
+              </div>
+              {neuImportHinweis && (
+                <p className="text-xs text-sl-success-text">{neuImportHinweis}</p>
+              )}
             </div>
           </div>
 
@@ -923,10 +1213,10 @@ export function TeamTemplatesPanel({
         </form>
       )}
 
-      {/* TAB 1: Team-Vorlagenliste */}
-      {ansicht === 'team' ? (
+      {/* TAB 1: Eigene/Space-Vorlagenliste */}
+      {ansicht === 'space' ? (
         <div className="rounded-xl border border-sl-border bg-sl-surface overflow-hidden">
-          {laedtTeam ? (
+          {laedtListe ? (
             <div className="divide-y divide-sl-border">
               {[0, 1, 2].map((idx) => (
                 <div key={idx} className="flex items-center justify-between px-5 py-4">
@@ -938,7 +1228,7 @@ export function TeamTemplatesPanel({
                 </div>
               ))}
             </div>
-          ) : gefilterteTeamTemplates.length === 0 ? (
+          ) : gefilterteTemplates.length === 0 ? (
             <div className="px-6 py-12 text-center space-y-3">
               <p className="text-sm font-medium text-sl-heading">
                 {templates.length === 0
@@ -950,8 +1240,8 @@ export function TeamTemplatesPanel({
               <p className="mx-auto max-w-md text-xs text-sl-muted">
                 {templates.length === 0
                   ? istUserScope
-                    ? 'Lege eine eigene Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog in deinen persönlichen Bereich.'
-                    : 'Lege eine eigene Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog. Neue Team-Vorlagen starten als Entwurf bis zur Freigabe.'
+                    ? 'Lege eine eigene Vorlage an, importiere ein bestehendes PDF als Hintergrund oder übernimm eine Katalog-Vorlage.'
+                    : 'Lege eine neue Vorlage an oder übernimm eine Grundstamm-Vorlage aus dem Katalog. Neue Space-Vorlagen starten als Entwurf bis zur Freigabe.'
                   : 'Filter oder Suchbegriff anpassen, um alle Vorlagen zu sehen.'}
               </p>
               {templates.length === 0 && !isReadOnly && (
@@ -977,7 +1267,7 @@ export function TeamTemplatesPanel({
             </div>
           ) : (
             <div className="divide-y divide-sl-border">
-              {gefilterteTeamTemplates.map((tpl) => {
+              {gefilterteTemplates.map((tpl) => {
                 const feldZahl = tpl.templateJson.schemas.reduce((sum, s) => sum + s.length, 0);
                 const beschaeftigt =
                   aktionId === tpl.id ||
@@ -1013,7 +1303,7 @@ export function TeamTemplatesPanel({
                                   : 'font-medium text-sl-warning-text'
                               }
                             >
-                              {tpl.published ? 'Freigegeben' : 'Entwurf (nur Admins)'}
+                              {tpl.published ? 'Freigegeben' : 'Entwurf (nur Space-Admins)'}
                             </span>
                           </>
                         )}
@@ -1034,9 +1324,7 @@ export function TeamTemplatesPanel({
                         {tpl.catalogTemplateId && tpl.catalogVersion && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-mono">
-                              Katalog v{tpl.catalogVersion}
-                            </span>
+                            <span className="font-mono">Katalog v{tpl.catalogVersion}</span>
                           </>
                         )}
                       </div>
@@ -1088,6 +1376,16 @@ export function TeamTemplatesPanel({
                         {isReadOnly ? 'Ansehen' : 'Bearbeiten'}
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() => void oeffneFreigaben(tpl)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sl-border bg-sl-canvas px-3 py-1.5 text-xs font-medium text-sl-primary hover:bg-sl-elevated whitespace-nowrap shrink-0"
+                        title="Vorlage per Principal-Grant für andere Spaces oder Nutzer teilen"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                        Teilen
+                      </button>
+
                       {!isReadOnly && !istUserScope && (
                         <button
                           type="button"
@@ -1129,7 +1427,7 @@ export function TeamTemplatesPanel({
                                 onClick={() => void handleLoeschen(tpl.id)}
                                 className="rounded-lg bg-sl-danger px-2.5 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
                               >
-                                Löschen bestätigen
+                                Endgültig löschen
                               </button>
                               <button
                                 type="button"
@@ -1167,10 +1465,10 @@ export function TeamTemplatesPanel({
               {[0, 1, 2].map((idx) => (
                 <div key={idx} className="flex items-center justify-between px-5 py-4">
                   <div className="space-y-2 w-2/3">
-                    <div className="h-4 w-52 rounded bg-sl-elevated" />
-                    <div className="h-3 w-96 max-w-full rounded bg-sl-elevated" />
+                    <div className="h-4 w-56 rounded bg-sl-elevated" />
+                    <div className="h-3 w-80 max-w-full rounded bg-sl-elevated" />
                   </div>
-                  <div className="h-8 w-32 rounded bg-sl-elevated" />
+                  <div className="h-8 w-36 rounded bg-sl-elevated" />
                 </div>
               ))}
             </div>
@@ -1179,24 +1477,23 @@ export function TeamTemplatesPanel({
               <p className="text-sm font-medium text-sl-heading">
                 {katalogTemplates.length === 0
                   ? 'Keine Katalog-Vorlagen verfügbar'
-                  : 'Keine Katalog-Vorlagen passen zum Filter'}
+                  : 'Keine Katalog-Vorlagen entsprechen dem Filter'}
               </p>
               <p className="mx-auto max-w-md text-xs text-sl-muted">
                 {katalogTemplates.length === 0
-                  ? 'Ein Systemadministrator kann die Katalog-Quellen unter „System-Administration → PDF-Katalog“ prüfen und synchronisieren.'
-                  : 'Suchbegriff oder Kategorie-Filter anpassen.'}
+                  ? 'Ein Systemadministrator kann unter System-Administration → PDF-Katalog Quellen synchronisieren.'
+                  : 'Suchbegriff oder Kategorie-Filter zurücksetzen.'}
               </p>
             </div>
           ) : (
             <div className="divide-y divide-sl-border">
-              {gefilterteKatalogTemplates.map((eintrag) => {
-                const key = `${eintrag.sourceId}:${eintrag.id}`;
-                const importiertGerade = aktionId === key;
-                const bereitsImTeam = templates.some(
+              {gefilterteKatalogTemplates.map((katTpl) => {
+                const key = `${katTpl.sourceId}:${katTpl.id}`;
+                const bereitsImportiert = templates.some(
                   (t) =>
-                    t.catalogSourceId === eintrag.sourceId &&
-                    t.catalogTemplateId === eintrag.id
+                    t.catalogSourceId === katTpl.sourceId && t.catalogTemplateId === katTpl.id
                 );
+                const beschaeftigt = aktionId === key;
 
                 return (
                   <div
@@ -1205,39 +1502,30 @@ export function TeamTemplatesPanel({
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-baseline gap-2">
-                        <span className="font-medium text-sl-heading">{eintrag.name}</span>
-                        <span className="font-mono text-xs tabular-nums text-sl-muted">
-                          v{eintrag.version}
-                        </span>
-                        {bereitsImTeam && (
-                          <>
-                            <span aria-hidden="true" className="text-xs text-sl-subtle">
-                              ·
-                            </span>
-                            <span className="text-xs text-sl-success-text">
-                              Bereits als Team-Kopie vorhanden
-                            </span>
-                          </>
+                        <span className="font-medium text-sl-heading">{katTpl.name}</span>
+                        <span className="font-mono text-xs text-sl-muted">v{katTpl.version}</span>
+                        {bereitsImportiert && (
+                          <span className="text-xs text-sl-success-text">
+                            · Bereits als Kopie vorhanden
+                          </span>
                         )}
                       </div>
-
                       <p className="text-xs text-sl-muted">
-                        {locale === 'en' ? eintrag.descriptionEn : eintrag.descriptionDe}
+                        {locale === 'en' ? katTpl.descriptionEn : katTpl.descriptionDe}
                       </p>
-
                       <div className="flex flex-wrap items-center gap-2 text-xs text-sl-muted">
-                        <span>{KATEGORIE_LABELS[eintrag.category]}</span>
+                        <span>{KATEGORIE_LABELS[katTpl.category]}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{eintrag.sourceLabel}</span>
+                        <span>{katTpl.sourceLabel}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
-                          {eintrag.placeholders.length} Platzhalter
+                          {katTpl.placeholders.length} Platzhalter
                         </span>
-                        {eintrag.targetModules && eintrag.targetModules.length > 0 && (
+                        {katTpl.targetModules && katTpl.targetModules.length > 0 && (
                           <>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono text-sl-primary">
-                              Module: {eintrag.targetModules.join(', ')}
+                              Export-Module: {katTpl.targetModules.join(', ')}
                             </span>
                           </>
                         )}
@@ -1247,20 +1535,18 @@ export function TeamTemplatesPanel({
                     <div className="shrink-0">
                       <button
                         type="button"
-                        disabled={isReadOnly || importiertGerade}
-                        onClick={() => void handleKatalogImport(eintrag.sourceId, eintrag.id)}
+                        disabled={isReadOnly || beschaeftigt}
+                        onClick={() => void handleKatalogImport(katTpl.sourceId, katTpl.id)}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-sl-accent px-3.5 py-2 text-xs font-medium text-sl-accent-contrast hover:bg-sl-accent-hover disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <DownloadCloud className="h-3.5 w-3.5" />
-                        {importiertGerade
+                        {beschaeftigt
                           ? 'Importiert…'
-                          : bereitsImTeam
+                          : bereitsImportiert
                             ? 'Erneut als Kopie importieren'
                             : istUserScope
-                              ? 'In meinen Bereich importieren'
-                              : istClubScope
-                                ? 'Für Verein importieren'
-                                : 'Für Team importieren'}
+                              ? 'Persönlich importieren'
+                              : 'Für Space importieren'}
                       </button>
                     </div>
                   </div>
@@ -1274,4 +1560,4 @@ export function TeamTemplatesPanel({
   );
 }
 
-export default TeamTemplatesPanel;
+export default SpaceTemplatesPanel;
