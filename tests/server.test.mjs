@@ -601,6 +601,7 @@ test('pdfImport: PDF basePdf + AcroForm-Extraktion (Textfeld & Checkbox) sowie J
 
 test('dist/server.js enthält eingebettete Migrationen 001..004 ohne Runtime-Import auf @sidelineos/plugin-sdk', async () => {
   const serverBundle = await fs.readFile(path.join(ROOT_DIR, 'dist/server.js'), 'utf8');
+  const sql004 = await fs.readFile(path.join(ROOT_DIR, 'migrations/004_unified_space_scope.sql'), 'utf8');
   assert.doesNotMatch(serverBundle, /from\s*["']@sidelineos\/plugin-sdk["']/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS catalog_sources/);
   assert.match(serverBundle, /CREATE TABLE IF NOT EXISTS team_templates/);
@@ -611,4 +612,12 @@ test('dist/server.js enthält eingebettete Migrationen 001..004 ohne Runtime-Imp
   assert.match(serverBundle, /idx_team_templates_space_published/);
   assert.match(serverBundle, /\bbackendPlugin\b/);
   assert.equal(crypto.createHash('sha256').update(serverBundle).digest('hex').length, 64);
+
+  // Regressionstest: Alter Check-Constraint muss VOR dem UPDATE auf scope_type = 'space' gedroppt
+  // und erst DANACH mit dem neuen Space-Constraint wieder angelegt werden.
+  const dropIdx = sql004.indexOf('DROP CONSTRAINT IF EXISTS chk_team_templates_scope_target');
+  const updateIdx = sql004.indexOf("SET scope_type = 'space'");
+  const addIdx = sql004.indexOf('ADD CONSTRAINT chk_team_templates_scope_target');
+  assert.ok(dropIdx >= 0 && updateIdx > dropIdx && addIdx > updateIdx, 'Migration 004 Reihenfolge fehlerhaft');
+  assert.match(sql004, /ALTER COLUMN scope_type SET DEFAULT 'space'/);
 });

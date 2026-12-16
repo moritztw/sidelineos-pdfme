@@ -2,8 +2,16 @@
 -- Verlustfreie Überführung bestehender Club- und Team-Templates in den einheitlichen Space-Scope.
 -- Core-Migration 004 übernimmt bestehende club.id und team.id 1:1 als space.id.
 
+-- WICHTIG: Bestehenden Check-Constraint aus Migration 003 ZUERST entfernen,
+-- da dieser scope_type = 'space' noch nicht erlaubt und sonst das folgende UPDATE blockiert.
+ALTER TABLE team_templates
+  DROP CONSTRAINT IF EXISTS chk_team_templates_scope_target;
+
 ALTER TABLE team_templates
   ADD COLUMN IF NOT EXISTS space_id TEXT;
+
+ALTER TABLE team_templates
+  ALTER COLUMN scope_type SET DEFAULT 'space';
 
 UPDATE team_templates
    SET space_id = COALESCE(team_id, club_id)
@@ -13,9 +21,6 @@ UPDATE team_templates
 UPDATE team_templates
    SET scope_type = 'space'
  WHERE scope_type IN ('club', 'team');
-
-ALTER TABLE team_templates
-  DROP CONSTRAINT IF EXISTS chk_team_templates_scope_target;
 
 ALTER TABLE team_templates
   ADD CONSTRAINT chk_team_templates_scope_target CHECK (
